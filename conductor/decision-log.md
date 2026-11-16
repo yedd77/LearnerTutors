@@ -83,3 +83,28 @@ Technical and business decisions made during development.
   - Only Ollama has been smoke-tested live. OpenAI and Gemini are covered by offline tests. Run one real chat and one suggestion request with each before relying on them in production.
   - `LANGSMITH_TRACING` still defaults to off and needs no `.env` entry.
 
+---
+
+### DECISION-005: Relevance threshold is on by default, calibrated per embedding model, and applied in `api/chat.py`
+- **Date**: 2026-11-16
+- **Track**: retrieval-relevance-threshold_20261116
+- **Decision**:
+  - Chunks with a cosine distance above the threshold are dropped. If every chunk is dropped, the user gets the existing no-context reply.
+  - When `RETRIEVAL_MAX_DISTANCE` is unset, the threshold comes from `CALIBRATED_MAX_DISTANCE` in `app/config.py`, currently `openai/text-embedding-3-small → 0.70`. Embedding models without a calibration get no filtering, plus a single `chat.retrieval.threshold_disabled` warning. `0` disables the filter, and any other value overrides the calibration.
+  - The filter runs in `api/chat.py`, right after the `retrieval_enabled` filter, and not in `search_course`. That way it can log the request id (`chat.retrieval.filtered id=… dropped=… kept=… threshold=… best_distance=…`), and `search_course` stays a pure access-control and retrieval function. The LangGraph track can reuse `_filter_by_relevance`.
+- **Rationale**: The spec's default of "off" would never run, because operators don't edit `.env` (see DECISION-004). A single global default is also unsafe, because distances aren't comparable across embedding models. A value calibrated for another model could reject every question.
+- **Calibration (2026-11-16)**: 51 questions against the live index (291 chunks, 3 courses), measured as best-match distance:
+  - on-topic: 0.19–0.63 (median 0.38)
+  - another course's topic: 0.64–0.87
+  - general off-topic: 0.77–0.94
+
+  A threshold of 0.70 keeps every on-topic question and rejects all off-topic ones. It also rejects 5 of 6 cross-course questions; the one kept was a closely related pharmacy topic at 0.64.
+- **Recalibrating** (after changing the embedding model, or if real questions are wrongly refused):
+  1. Embed a few on-topic and off-topic questions per course with the new model.
+  2. Query the course collection and record the best-match distance for each.
+  3. Pick a value between the highest on-topic and the lowest off-topic distance, and add it to `CALIBRATED_MAX_DISTANCE`.
+  4. Confirm with the RAGAS pipeline (`eval/`), with the threshold on and with it set to `0`, that answer quality didn't drop.
+- **Impact**:
+  - Off-topic questions are refused without an LLM call.
+  - `distance` appears in logs only, never in the API response.
+  - The threshold is a server setting, not a Moodle setting.
