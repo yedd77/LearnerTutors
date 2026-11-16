@@ -3,15 +3,23 @@
   "track_id": "adaptive-retrieval-eval_20261116",
   "name": "Evaluation, Grounding Validation & Adaptive Retrieval",
   "type": "feature",
-  "status": "new",
+  "status": "deferred",
   "priority": "important",
   "superpower_enhanced": true,
   "created_at": "2026-11-16",
-  "depends_on": ["langgraph-rag-workflow_20261116", "dependency-hygiene_20261116"],
+  "depends_on": [
+    "langgraph-rag-workflow_20261116",
+    "dependency-hygiene_20261116"
+  ],
   "sprint_order": 9,
   "loop_state": {
     "current_step": "NOT_STARTED",
     "step_status": "NOT_STARTED",
     "fix_cycle_count": 0
+  },
+  "deferred": {
+    "date": "2026-11-16",
+    "by": "developer",
+    "notes": "When resumed: make validation default low_quality instead of off (no .env flags), and get approval plus a cost estimate before any RAGAS/OpenAI evaluation runs."
   }
 }
