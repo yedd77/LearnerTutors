@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "provider-consolidation_20261116",
+  "name": "Provider Code Consolidation",
+  "type": "refactor",
+  "status": "new",
+  "priority": "important",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": ["test-harness_20261116"],
+  "sprint_order": 3,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "dependency-hygiene_20261116",
+  "name": "Dependency Hygiene",
+  "type": "infrastructure",
+  "status": "new",
+  "priority": "important",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": [],
+  "sprint_order": 2,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}

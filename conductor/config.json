@@ -1,0 +1,6 @@
+{
+  "mode": "agentic",
+  "max_fix_cycles": 5,
+  "planning_model": "opus",
+  "execution_model": "sonnet"
+}

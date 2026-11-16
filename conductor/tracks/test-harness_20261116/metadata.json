@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "test-harness_20261116",
+  "name": "Test Harness & Core Coverage",
+  "type": "infrastructure",
+  "status": "new",
+  "priority": "critical",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": [],
+  "sprint_order": 1,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}

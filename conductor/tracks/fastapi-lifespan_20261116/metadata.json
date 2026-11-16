@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "fastapi-lifespan_20261116",
+  "name": "FastAPI Lifespan Migration",
+  "type": "refactor",
+  "status": "new",
+  "priority": "nice-to-have",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": ["test-harness_20261116"],
+  "sprint_order": 5,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}

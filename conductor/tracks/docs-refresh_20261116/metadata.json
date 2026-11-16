@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "docs-refresh_20261116",
+  "name": "Docs Refresh",
+  "type": "refactor",
+  "status": "new",
+  "priority": "nice-to-have",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": ["provider-consolidation_20261116"],
+  "sprint_order": 6,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}
