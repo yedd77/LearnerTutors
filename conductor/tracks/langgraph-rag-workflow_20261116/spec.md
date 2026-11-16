@@ -1,5 +1,14 @@
 # Track Spec: LangGraph RAG Workflow
 
+> **Revised per developer direction (DECISION-006):**
+> - There is no `RAG_GRAPH_ENABLED` flag; the graph is the only chat path.
+> - There are no `RAG_AUX_PROVIDER`/`RAG_AUX_MODEL` settings; every step uses the request's provider and model.
+> - Nothing is documented in `.env.example`, which is deprecated.
+> - `search_course` takes no `user_id`.
+> - The classifier is two-stage.
+>
+> Where the text below conflicts, the revision wins.
+
 ## Objectives
 - Orchestrate chat with a LangGraph `StateGraph`:
   - classify the question

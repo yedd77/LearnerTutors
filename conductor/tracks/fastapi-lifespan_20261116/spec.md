@@ -6,7 +6,7 @@ Replace the deprecated `@app.on_event("startup")` with a lifespan context manage
 ## Requirements
 - Add a `lifespan` async context manager in `app/main.py` and pass it to `FastAPI(..., lifespan=lifespan)`.
 - Startup: the same Chroma warm-up and migration as `warm_vector_store`, with the same non-fatal failure behaviour and log events (`startup.vector_store.*`).
-- Shutdown: `_retrieval_executor.shutdown(wait=False, cancel_futures=True)` from `api/chat.py`, logged as `shutdown.*`.
+- Shutdown: `retrieval_executor.shutdown(wait=False, cancel_futures=True)` from `app/services/retrieval.py` (moved there by langgraph-rag-workflow), logged as `shutdown.*`.
 
 ## Acceptance Criteria
 - No FastAPI deprecation warnings at startup.

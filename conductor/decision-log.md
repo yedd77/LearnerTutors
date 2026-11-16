@@ -18,9 +18,9 @@ Technical and business decisions made during development.
 - **Date**: 2026-11-16
 - **Track**: langchain-foundation_20261116, langgraph-rag-workflow_20261116, adaptive-retrieval-eval_20261116
 - **Decision**:
-  - LangChain chat models go behind `llm_provider.py`, which remains the single provider abstraction. The rollout uses an `LLM_BACKEND` switch.
+  - LangChain chat models go behind `llm_provider.py`, which remains the single provider abstraction. The rollout uses an `LLM_BACKEND` switch. *(Superseded by DECISION-004: no switch.)*
   - LangChain is **not** used for embeddings, the vector store, loaders or prompt templates.
-  - LangGraph orchestrates chat behind `RAG_GRAPH_ENABLED`.
+  - LangGraph orchestrates chat behind `RAG_GRAPH_ENABLED`. *(Superseded by DECISION-006: the graph is the only chat path.)*
   - The access scope (course, user, visibility) is passed as immutable runtime context, never as graph state.
   - The grounding validator is opt-in (`RAG_VALIDATION_MODE=off` by default).
   - Conversational messages get short ungrounded replies. Academic questions without relevant course content get the existing no-context message, never a model-knowledge answer.
@@ -108,3 +108,34 @@ Technical and business decisions made during development.
   - Off-topic questions are refused without an LLM call.
   - `distance` appears in logs only, never in the API response.
   - The threshold is a server setting, not a Moodle setting.
+
+---
+
+### DECISION-006: The LangGraph workflow is the only chat path, uses the request's model, and classifies cheaply first
+- **Date**: 2026-11-16
+- **Track**: langgraph-rag-workflow_20261116
+- **Decision**:
+  1. **No `RAG_GRAPH_ENABLED` flag.** `POST /chat` always runs `app/rag_graph`. The old linear path was removed; the graph produces the same responses for single-turn course questions, and all pre-existing chat tests pass unchanged. Rollback is a git revert.
+  2. **No `RAG_AUX_PROVIDER`/`RAG_AUX_MODEL`.** Classify and rewrite calls use the provider and model Moodle sends with the request, so switching models in Moodle applies to every step.
+  3. **Two-stage classification.** A regex check decides clear cases without an LLM call:
+     - greetings, thanks, "who are you" and "can you help me" → conversational;
+     - a trailing "?", a leading question or study verb (including contractions such as "what's"), or 6+ words → course question.
+
+     Only short, ambiguous messages ("lol", "chlorophyll") reach the LLM classifier. The spec sent every plain `ask` message to the LLM, which would have added a full round-trip to most chats.
+  4. **Retries only when they can help.** A rewritten retry runs only when the last search returned chunks that the relevance threshold rejected. It never runs for an empty course, `include_course_documents=false`, or exact-text extraction. It also stops when the rewrite returns the same query (for example after a rewrite failure).
+  5. **`search_course` takes no `user_id`** (DECISION-003). The spec's call signature predated that change.
+  6. **Shared retrieval module.** `app/services/retrieval.py` holds the retrieval executor, `filter_by_relevance`, `build_context_and_sources` and `NO_CONTEXT_ANSWER`. The existing `chat.*` log events are kept, emitted from the graph nodes.
+- **Settings** (code defaults; nothing to set in `.env`): `RAG_MAX_RETRIEVAL_ATTEMPTS=2` (hard cap 3) and `RAG_AUX_TIMEOUT_SECONDS=20`.
+- **LLM calls per request:**
+
+  | Request | Extra LLM calls |
+  |---|---|
+  | clear first-turn course question | 0 |
+  | follow-up | 1 (rewrite) |
+  | ambiguous short message | 1 (classify) |
+  | off-topic with retry | 1 |
+  | worst case | 1 classify + 2 rewrites |
+
+  Logged as `rag_graph.finish … llm_calls=N`.
+- **Smoke tests**: run locally on Ollama `qwen2.5:7b-instruct` and `qwen3:1.7b`, with `nomic-embed-text` embeddings in a temporary store. Greetings, thanks, "lol", a one-word topic, a first-turn question, a history follow-up and two off-topic questions all routed and answered correctly. qwen3:1.7b once added a fact not in the context; the grounding validator (adaptive-retrieval-eval) targets this.
+
