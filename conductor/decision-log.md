@@ -71,3 +71,15 @@ Technical and business decisions made during development.
   - Existing personal chunks stay in Chroma but are never retrieved. They can be listed via `get_retrieval_report()` (visibility `personal`) and removed via `DELETE /documents/{id}?course_id=`.
   - The Moodle plugin (separate repo, not changed) must stop offering student uploads, or students will see 400 errors.
 
+---
+
+### DECISION-004: LangChain is the only generation path; no backend switch in .env
+- **Date**: 2026-11-16
+- **Track**: langchain-foundation_20261116
+- **Decision**: The `llm_backend` setting (spec steps 4 and 10) and the native HTTP/SDK generation path were removed. `llm_provider.py` always uses LangChain chat models. This replaces an earlier draft of this entry that kept `native` as the default.
+- **Rationale**: Per developer direction, provider configuration is per request, not per environment. Moodle sends the provider and model with each request and pushes keys through `POST /admin/config`, and `.env.example` is deprecated. A `.env` switch would be unset on real deployments, so LangChain would never run. Each call builds a new model from `get_settings()`, so switching provider at runtime (e.g. Ollama `qwen2.5:7b-instruct` to Gemini `gemini-4-argon`) needs no restart and no config change. A test covers exactly this switch through the admin and chat endpoints.
+- **Alternatives**: Keep the native path for one release behind an env switch (rejected: it doesn't fit the deployment model, and rollback is a git revert).
+- **Impact**:
+  - Only Ollama has been smoke-tested live. OpenAI and Gemini are covered by offline tests. Run one real chat and one suggestion request with each before relying on them in production.
+  - `LANGSMITH_TRACING` still defaults to off and needs no `.env` entry.
+

@@ -27,7 +27,7 @@
 
 ## Anti-patterns to Avoid
 - **Duplicated provider branches.** `llm_provider.py` repeats the OpenAI/Ollama/Gemini request code three times. Don't add a fourth copy (see provider-consolidation).
-- **Dead modules.** `services/openai_client.py` and `services/gemini_client.py` are not imported anywhere. Don't build on them.
+- **Provider abstraction.** All chat generation goes through `services/llm_provider.py` (LangChain only; provider and model come from Moodle per request, never from `.env`) (`generate_answer_async`, `generate_messages`, `generate_structured`, `generate_structured_sync`). The old `openai_client.py` and `gemini_client.py` were deleted in langchain-foundation_20261116. Build LangChain models only via `_chat_model()` (fresh per call, `max_retries=0`), never as module-level singletons, and never import the `langchain` umbrella package in `app/`. Sync callers use `generate_structured_sync`, never `asyncio.run`: langchain-openai caches its async httpx client process-wide.
 - **`if exc.response` on a `requests.Response`.** It is falsy for 4xx/5xx, so use `is not None`.
 - **Using `str.format` on prompt or document text.** Braces in retrieved content would break it. Use `_fill`.
 - **Reading settings once at import** for values that Moodle changes at runtime. Call `get_settings()` per request.

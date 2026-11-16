@@ -66,7 +66,7 @@ eval/  generate_dataset ─▶ run_rag_response (HTTP) ─▶ run_evaluation (RA
 
 ## 5. Gaps & Opportunities
 - 🔴 **No automated tests.** Access-control filters, auth, config encryption and routing are unverified (blocks R1, R4).
-- 🟡 **Duplicated provider code.** `llm_provider.py` has three near-identical provider branches, and `services/openai_client.py` and `services/gemini_client.py` are not imported anywhere.
+- ✅ **Duplicated provider code.** Resolved in langchain-foundation_20261116. The native branches share request builders, and the dead `openai_client.py` and `gemini_client.py` modules were deleted.
 - 🟡 **No relevance threshold.** Any nearest chunk is used as context, however distant (R2).
 - 🟡 **Dependency hygiene.** Eval imports `openai`, which is undeclared; `ragas` and `langchain` are unpinned; runtime and eval dependencies are mixed (R5).
 - 🟢 **Deprecated startup hook.** `@app.on_event("startup")` should be replaced with a lifespan handler, and the retrieval executor should shut down cleanly.
