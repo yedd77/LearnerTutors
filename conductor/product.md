@@ -27,7 +27,7 @@ A course-grounded AI study assistant for Moodle. Students get trustworthy answer
    - `/quiz`
    - `/studyguide`
    - `/extract` (verbatim text)
-3. **Document indexing**: PDF, DOCX, PPTX, TXT and MD, page/slide-aware. Visibility is `personal` (owner only) or `course`. Retrieval can be toggled per document, and documents can be re-indexed or deleted.
+3. **Document indexing**: PDF, DOCX, PPTX, TXT and MD, page/slide-aware. Course-wide documents only. Personal student uploads were removed on 2026-11-16 (DECISION-003), and the API rejects them. Retrieval can be toggled per document, and documents can be re-indexed or deleted.
 4. **Starter suggestions**: three LLM-generated starter questions per document, with single-slot regeneration.
 5. **Runtime provider configuration**: Moodle pushes the chat and image provider, model and keys. Keys are Fernet-encrypted at rest and applied without a restart.
 6. **Multi-provider support**: OpenAI, Gemini and Ollama for chat. Embeddings are configured independently. OpenAI and Gemini for images.
@@ -39,7 +39,7 @@ A course-grounded AI study assistant for Moodle. Students get trustworthy answer
 
 ## Goals
 - Answers stay grounded in retrieved material and cite their sources.
-- A student never retrieves another student's personal documents or another course's material.
+- A student never retrieves another course's material, and legacy personal uploads are never retrieved by anyone.
 - Admins can change providers and models from Moodle with zero downtime.
 - Measurable quality through a repeatable evaluation.
 

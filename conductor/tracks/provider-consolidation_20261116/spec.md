@@ -1,5 +1,7 @@
 # Track Spec: Provider Code Consolidation
 
+> **SUPERSEDED (2026-11-16)** by `langchain-foundation_20261116`, which carries out all of the requirements below (dead-module removal, deduplication and the `exc.response` fix) while moving `llm_provider.py` onto LangChain. See DECISION-001.
+
 ## Goal
 One clear implementation per provider for chat generation, with dead modules removed, and with no change to external behaviour.
 

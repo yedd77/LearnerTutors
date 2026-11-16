@@ -33,4 +33,5 @@ Up-to-date, accurate developer documentation for setting up, running, testing an
 - If `CLAUDE.md` is present at the repo root, keep it consistent with these docs.
 
 ## Dependencies
-- provider-consolidation_20261116 (so the docs describe the final module layout)
+- langchain-foundation_20261116 (so the docs describe the final module layout; it supersedes provider-consolidation)
+- Once langgraph-rag-workflow_20261116 lands, also document `app/rag_graph/` and its feature flags.

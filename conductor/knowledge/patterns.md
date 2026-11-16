@@ -5,7 +5,7 @@
 - **Single config source.** `app.config.get_settings()` merges `.env` with `storage/runtime_config.json`. It is cached under a lock and invalidated by the file's mtime, so updates reach every worker without a restart.
 - **Moodle-pushed runtime config.** `POST /api/v1/admin/config` writes atomically (temp file + `replace`), and keys are Fernet-encrypted at rest. Chat and image keys live in separate maps. Omitting a key keeps the stored one; `clear_*` flags delete it.
 - **Embedding-space isolation.** The Chroma collection name is `{base}_{provider}_{model_slug}_{sha256(identity)[:8]}`, so different embedding models never share a collection.
-- **Access control in the query.** `search_course` filters on `course_id` AND `retrieval_enabled` AND (own `personal` docs OR `course` docs when allowed).
+- **Access control in the query.** `search_course` filters on `course_id` AND `retrieval_enabled` AND `visibility == "course"`. It returns `[]` without querying when `include_course_documents` is false. Personal uploads were removed (DECISION-003); legacy personal chunks are excluded by the visibility clause.
 - **Prompt composition.** System message = `core/instructions.md` + `core/grounding.md` + `core/answer_format.md`. User message = the tool template filled with `{context}`/`{history}`/`{question}`.
 
 ## Common Solutions

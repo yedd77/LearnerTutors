@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "track_id": "adaptive-retrieval-eval_20261116",
+  "name": "Evaluation, Grounding Validation & Adaptive Retrieval",
+  "type": "feature",
+  "status": "new",
+  "priority": "important",
+  "superpower_enhanced": true,
+  "created_at": "2026-11-16",
+  "depends_on": ["langgraph-rag-workflow_20261116", "dependency-hygiene_20261116"],
+  "sprint_order": 9,
+  "loop_state": {
+    "current_step": "NOT_STARTED",
+    "step_status": "NOT_STARTED",
+    "fix_cycle_count": 0
+  }
+}

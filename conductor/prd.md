@@ -36,7 +36,7 @@ Moodle plugin ──X-RAG-API-Key──▶ FastAPI (app/main.py, /api/v1)
                                        ▲ read by config.get_settings() (mtime-invalidated cache)
   documents.py  upload ─▶ document_parser ─▶ chunker ─▶ vector_store.index_document
                                                       └▶ embedding_provider.embed_texts ─▶ Chroma
-  chat.py       prompt_router ─▶ vector_store.search_course (course/visibility/enabled filter)
+  chat.py       prompt_router ─▶ vector_store.search_course (course/enabled filter, course docs only)
                 ─▶ [S1..Sn] passages + SourceItems ─▶ prompt_builder (core + tool prompt)
                 ─▶ llm_provider.generate_answer_async ─▶ (optional) illustrations
   illustrations.py  GET signed URL ─▶ storage/illustrations/
@@ -50,7 +50,7 @@ eval/  generate_dataset ─▶ run_rag_response (HTTP) ─▶ run_evaluation (RA
 ## 3. Current Features
 - Grounded chat with history, source markers and de-duplicated sources
 - Nine prompt tools, routed by slash command, rules or an explicit `tool_id` (no LLM classifier)
-- PDF, DOCX, PPTX, TXT and MD indexing with page/slide numbers; personal or course visibility; per-document retrieval toggle; re-index and delete; 409 on course conflict
+- PDF, DOCX, PPTX, TXT and MD indexing with page/slide numbers; course-wide documents only (personal uploads removed, DECISION-003); per-document retrieval toggle; re-index and delete; 409 on course conflict
 - Document starter suggestions (batch and single-slot)
 - `/explain` illustrations (OpenAI or Gemini) behind HMAC-signed, expiring URLs
 - Runtime provider, model and key configuration from Moodle, with separate chat and image keys and an option to reuse the chat key
@@ -95,6 +95,21 @@ Build a safety net (tests, clean dependencies) and pay down the riskiest technic
                    ├──▶ [4 retrieval-relevance-threshold]
                    └──▶ [5 fastapi-lifespan]
 [2 dependency-hygiene]   (independent, can run in parallel with 1)
+```
+
+### Extension: LangChain / LangGraph Initiative (added 2026-11-16, DECISION-001)
+
+| # | Track | Type | Priority | Depends On | Est. Complexity |
+|---|-------|------|----------|------------|-----------------|
+| 7 | LangChain Foundation & Provider Integration (supersedes #3) | refactor | 🟡 | 1, 2 | L |
+| 8 | LangGraph RAG Workflow | feature | 🟡 | 7, 4, 1 | L |
+| 9 | Evaluation, Grounding Validation & Adaptive Retrieval | feature | 🟡 | 8, 2 | L |
+
+```text
+[1 test-harness] ─┐
+[2 dep-hygiene] ──┴─▶ [7 langchain-foundation] ─┬─▶ [8 langgraph-rag-workflow] ─▶ [9 adaptive-retrieval-eval]
+[4 relevance-threshold] ────────────────────────┘
+[7] ─▶ [6 docs-refresh]
 ```
 
 ## 7. Quality Baseline

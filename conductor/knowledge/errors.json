@@ -1,4 +1,32 @@
 {
   "version": 1,
-  "errors": []
+  "errors": [
+    {
+      "id": "ERR-001",
+      "found": "2026-11-16",
+      "track": "test-harness_20261116",
+      "severity": "low",
+      "status": "open",
+      "location": "app/prompt_builder.py::_fill",
+      "summary": "Placeholders are substituted again inside already-inserted values.",
+      "detail": "Retrieved document text containing '{question}' or '{history}' is rewritten with the reader's question or conversation history before the prompt is sent. This contradicts the function's stated intent (never interpret braces in retrieved documents). The text only reaches the model, so it is a prompt-integrity bug, not a data leak.",
+      "pinned_by": "tests/test_prompt_builder.py::test_fill_does_not_rewrite_placeholders_inside_document_text (strict xfail)",
+      "suggested_fix": "Substitute all placeholders in a single pass over the template (one re.sub with a callback), and drop the sequential str.replace loop."
+    },
+    {
+      "id": "ERR-002",
+      "found": "2026-11-16",
+      "track": "test-harness_20261116",
+      "severity": "high",
+      "status": "resolved",
+      "location": "app/services/vector_store.py::search_course",
+      "summary": "include_course_documents=false makes every chat request fail with HTTP 422.",
+      "detail": "With the flag off, the visibility filter is an $or containing a single clause. Chroma 1.5.9 rejects that with ValueError ('list with at least two where expressions'), and api/chat.py maps ValueError to HTTP 422 with Chroma's message. Personal-documents-only mode is therefore unusable. The failure is closed (no data is exposed).",
+      "verified": "Chroma 1.5.9: single-clause $or raises ValueError; using the clause directly returns exactly the owner's personal chunks.",
+      "pinned_by": "regression tests (no longer xfail)",
+      "suggested_fix": "When include_course_documents is false, use the personal clause directly instead of wrapping it in $or; keep $or only when there are two clauses. Then remove the xfail markers.",
+      "resolved": "2026-11-16",
+      "resolution": "Resolved by removing personal (student-owned) uploads (DECISION-003). search_course no longer builds an $or: it filters on course_id, retrieval_enabled and visibility=='course', and returns [] without querying when include_course_documents is false. Regression tests: test_vector_store.py::test_course_documents_excluded_returns_nothing_without_querying and test_chat_api.py::test_excluding_course_documents_returns_the_no_context_message."
+    }
+  ]
 }
