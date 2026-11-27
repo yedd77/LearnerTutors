@@ -10,13 +10,14 @@ from pathlib import Path
 from typing import Annotated
 
 from pydantic import BaseModel
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 
 from app.config import get_settings
-from app.schemas import DeleteResponse, ExamBlueprintSummary, IndexResponse
+from app.schemas import DeleteResponse, ExamBlueprintSummary, IndexJobResponse, IndexResponse
 from app.security import RequireApiKey
 from app.services import document_images
 from app.services import exam_blueprint as blueprints
+from app.services import index_jobs
 from app.services.chunker import chunk_sections
 from app.services.document_parser import SUPPORTED_EXTENSIONS, DocumentParseError, extract_sections
 from app.services.suggestion_generator import (
@@ -91,11 +92,40 @@ def index_upload(
     ``document_role="past_exam"`` stores only the paper's structure for /exam
     instead (see ``_index_past_exam``); omitted or ``"course_material"`` is the
     normal path.
-    Errors: 400 (visibility/role/empty), 409 (document_id belongs to another course),
+    Errors: 400 (visibility/role/empty), 409 (document_id belongs to another course,
+    or the run was cancelled by a delete or a newer upload of the document),
     413 (size or chunk limit), 415 (type), 422 (unparseable or not an exam paper),
     502 (embedding/store/analysis).
+
+    The request waits for the whole pipeline. ``POST /documents/index-jobs``
+    runs the same pipeline in the background instead.
     """
-    s = get_settings()
+    role = _index_role(visibility, document_role)
+    started = time.perf_counter()
+    filename = _upload_filename(file)
+    logger.info(
+        "document.index.start document=%s course=%s filename=%s visibility=%s role=%s",
+        document_id, course_id, filename, visibility, role,
+    )
+    content = _read_upload(file, filename)
+    _check_document_course(document_id, course_id)
+    run, _ = index_jobs.create(document_id, course_id, filename, blueprints.content_hash(content),
+                               background=False)
+    try:
+        return _run_index(run["job_id"], document_id, course_id, owner_id, filename, content,
+                          retrieval_enabled, generate_suggestions, role, started)
+    except index_jobs.IndexCancelled as exc:
+        logger.info("document.index.cancelled document=%s course=%s", document_id, course_id)
+        raise HTTPException(409, CANCELLED_MESSAGE) from exc
+    finally:
+        index_jobs.finish(run["job_id"])
+
+
+CANCELLED_MESSAGE = "Indexing was cancelled because the document was deleted or replaced by a newer upload."
+
+
+def _index_role(visibility: str | None, document_role: str | None) -> str:
+    """Validate visibility and role (400 otherwise); return the role."""
     # Personal (student-owned) uploads were removed. Require an explicit course
     # visibility: an omitted value used to mean "personal", so silently treating
     # it as course-wide could expose a student's file to the whole course.
@@ -107,21 +137,116 @@ def index_upload(
     role = document_role or blueprints.COURSE_MATERIAL_ROLE
     if role not in blueprints.DOCUMENT_ROLES:
         raise HTTPException(400, "document_role must be 'course_material' or 'past_exam'.")
+    return role
 
-    started = time.perf_counter()
-    filename = _upload_filename(file)
-    logger.info(
-        "document.index.start document=%s course=%s filename=%s visibility=%s role=%s",
-        document_id, course_id, filename, visibility, role,
-    )
-    content = _read_upload(file, filename)
+
+def _check_document_course(document_id: str, course_id: int) -> None:
+    """409 when ``document_id`` is already a past paper of another course."""
     other_course = blueprints.document_course(document_id)
     if other_course is not None and other_course != course_id:
         raise HTTPException(409, f"Document '{document_id}' belongs to another course.")
+
+
+@router.post("/index-jobs", response_model=IndexJobResponse, status_code=202)
+def queue_index_job(
+    file: Annotated[UploadFile, File()],
+    document_id: Annotated[str, Form(min_length=1, max_length=100)],
+    course_id: Annotated[int, Form(gt=0)],
+    owner_id: Annotated[int, Form(gt=0)],
+    visibility: Annotated[str | None, Form()] = None,
+    retrieval_enabled: Annotated[bool, Form()] = True,
+    generate_suggestions: Annotated[bool, Form()] = False,
+    document_role: Annotated[str | None, Form(max_length=40)] = None,
+):
+    """Queue the ``POST /documents/index`` pipeline and return 202 with the job at once.
+
+    Same form fields as ``/documents/index``. The request is validated before
+    queuing (400, 409, 413, 415 as there); parse, embedding and analysis errors
+    are reported in the job (``status="failed"``, ``error``, ``error_code``).
+    Identical content for a document with an active job returns that job.
+    A newer upload or a delete of the document cancels its running job.
+    429 when ``INDEXING_QUEUE_LIMIT`` jobs are already waiting.
+    """
+    role = _index_role(visibility, document_role)
+    filename = _upload_filename(file)
+    content = _read_upload(file, filename)
+    _check_document_course(document_id, course_id)
+    try:
+        record, created = index_jobs.create(document_id, course_id, filename,
+                                            blueprints.content_hash(content), background=True)
+    except index_jobs.JobQueueFull as exc:
+        raise HTTPException(429, "The indexing queue is full. Try again in a few minutes.") from exc
+    logger.info("document.index_job.%s job=%s document=%s course=%s filename=%s role=%s",
+                "queued" if created else "reused", record["job_id"], document_id, course_id, filename, role)
+    if created:
+        job_id = record["job_id"]
+        index_jobs.submit(job_id, lambda: _background_index(
+            job_id, document_id, course_id, owner_id, filename, content, retrieval_enabled,
+            generate_suggestions, role))
+    return IndexJobResponse(**record)
+
+
+@router.get("/index-jobs/{job_id}", response_model=IndexJobResponse)
+def index_job_status(job_id: str, course_id: Annotated[int, Query(gt=0)]):
+    """Status, stage and progress of a background indexing job (404 if unknown in this course).
+
+    ``result`` holds the ``/documents/index`` response once ``status="ready"``.
+    """
+    record = index_jobs.get(job_id, course_id)
+    if record is None:
+        raise HTTPException(404, "Indexing job not found in this course.")
+    return IndexJobResponse(**record)
+
+
+def _background_index(job_id: str, document_id: str, course_id: int, owner_id: int, filename: str,
+                      content: bytes, retrieval_enabled: bool, generate_suggestions: bool,
+                      role: str) -> None:
+    """Run one queued job and record its outcome. Never raises."""
+    started = time.perf_counter()
+    try:
+        index_jobs.check(job_id)
+        index_jobs.update(job_id, status=index_jobs.PROCESSING, stage="starting", progress=5)
+        result = _run_index(job_id, document_id, course_id, owner_id, filename, content,
+                            retrieval_enabled, generate_suggestions, role, started)
+    except index_jobs.IndexCancelled:
+        logger.info("document.index_job.cancelled job=%s document=%s", job_id, document_id)
+        index_jobs.update(job_id, status=index_jobs.CANCELLED, stage="cancelled",
+                          error=CANCELLED_MESSAGE, error_code=409)
+    except HTTPException as exc:
+        # These details are the same safe messages the synchronous endpoint returns.
+        logger.info("document.index_job.failed job=%s document=%s code=%s", job_id, document_id,
+                    exc.status_code)
+        index_jobs.update(job_id, status=index_jobs.FAILED, stage="failed",
+                          error=str(exc.detail), error_code=exc.status_code)
+    except Exception:
+        logger.exception("document.index_job.error job=%s document=%s", job_id, document_id)
+        index_jobs.update(job_id, status=index_jobs.FAILED, stage="failed",
+                          error="Indexing failed. Check the backend logs for details.", error_code=500)
+    else:
+        index_jobs.update(job_id, status=index_jobs.READY, stage="done", progress=100,
+                          result=result.model_dump(mode="json"))
+    finally:
+        index_jobs.finish(job_id)
+
+
+def _run_index(job_id: str, document_id: str, course_id: int, owner_id: int, filename: str,
+               content: bytes, retrieval_enabled: bool, generate_suggestions: bool, role: str,
+               started: float) -> IndexResponse:
+    """The indexing pipeline shared by the synchronous and background endpoints.
+
+    Raises HTTPException for client-visible failures and IndexCancelled when
+    the run was cancelled. Stage and progress go to the run's job record.
+    Writes happen under the document's lock, after a final cancel check.
+    """
+    s = get_settings()
     if role == blueprints.PAST_EXAM_ROLE:
-        return _index_past_exam(document_id, course_id, filename, content, retrieval_enabled,
+        return _index_past_exam(job_id, document_id, course_id, filename, content, retrieval_enabled,
                                 started)
 
+    def stage(name: str, progress: int) -> None:
+        index_jobs.update(job_id, stage=name, progress=progress)
+
+    stage("extracting", 10)
     parse_started = time.perf_counter()
     try:
         sections = extract_sections(filename, content)
@@ -138,47 +263,58 @@ def index_upload(
     if len(chunks) > s.max_chunks:
         raise HTTPException(413, f"File produces more than {s.max_chunks} chunks.")
 
-    index_started = time.perf_counter()
-    logger.info("document.vector_index.start document=%s chunks=%s", document_id, len(chunks))
-    try:
-        count = index_document(
-            document_id,
-            filename,
-            course_id,
-            owner_id,
-            chunks,
-            retrieval_enabled=retrieval_enabled,
+    stage("embedding", 25)
+    with index_jobs.document_lock(document_id):
+        index_jobs.check(job_id)
+        index_started = time.perf_counter()
+        logger.info("document.vector_index.start document=%s chunks=%s", document_id, len(chunks))
+        try:
+            count = index_document(
+                document_id,
+                filename,
+                course_id,
+                owner_id,
+                chunks,
+                retrieval_enabled=retrieval_enabled,
+                should_stop=index_jobs.stopper(job_id),
+                on_progress=lambda done, total: stage("embedding", 25 + 60 * done // max(1, total)),
+            )
+        except index_jobs.IndexCancelled:
+            # The cancelled reindex removed the old chunks; remove the old images too.
+            document_images.delete_document_images(course_id, document_id)
+            raise
+        except DocumentCourseConflictError as exc:
+            logger.warning("document.index.conflict document=%s course=%s error=%s", document_id, course_id, exc)
+            raise HTTPException(409, str(exc)) from exc
+        except Exception as exc:
+            logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
+            # The failed reindex removed the old chunks; remove the old images too.
+            document_images.delete_document_images(course_id, document_id)
+            # Details (provider response bodies, store errors) are logged above, not returned.
+            raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
+
+        logger.info(
+            "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
+            document_id, count, (time.perf_counter() - index_started) * 1000,
         )
-    except DocumentCourseConflictError as exc:
-        logger.warning("document.index.conflict document=%s course=%s error=%s", document_id, course_id, exc)
-        raise HTTPException(409, str(exc)) from exc
-    except Exception as exc:
-        logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
-        # The failed reindex removed the old chunks; remove the old images too.
-        document_images.delete_document_images(course_id, document_id)
-        # Details (provider response bodies, store errors) are logged above, not returned.
-        raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
+        # The document is course material now; it no longer shapes /exam papers.
+        if blueprints.delete_blueprint(course_id, document_id):
+            logger.info("document.exam_blueprint.removed document=%s reason=role_changed", document_id)
 
-    logger.info(
-        "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
-        document_id, count, (time.perf_counter() - index_started) * 1000,
-    )
-    # The document is course material now; it no longer shapes /exam papers.
-    if blueprints.delete_blueprint(course_id, document_id):
-        logger.info("document.exam_blueprint.removed document=%s reason=role_changed", document_id)
-
-    # Figures are optional: a failure is logged and never fails indexing.
-    try:
-        stored_images = document_images.store_document_images(course_id, document_id, sections, chunks)
-        logger.info("document.images.finish document=%s images=%s", document_id, stored_images)
-    except Exception:
-        logger.exception("document.images.error document=%s", document_id)
-        document_images.delete_document_images(course_id, document_id)
+        # Figures are optional: a failure is logged and never fails indexing.
+        stage("images", 90)
+        try:
+            stored_images = document_images.store_document_images(course_id, document_id, sections, chunks)
+            logger.info("document.images.finish document=%s images=%s", document_id, stored_images)
+        except Exception:
+            logger.exception("document.images.error document=%s", document_id)
+            document_images.delete_document_images(course_id, document_id)
 
     # Suggestions run as a separate Moodle background task so slow LLM
     # generation never holds up indexing completion or the document status.
     suggestions = []
     if generate_suggestions:
+        stage("suggestions", 95)
         suggestions_started = time.perf_counter()
         try:
             suggestions = generate_document_suggestions(filename, sections)
@@ -215,7 +351,7 @@ def _blueprint_summary(blueprint: blueprints.ExamBlueprint) -> ExamBlueprintSumm
     )
 
 
-def _index_past_exam(document_id: str, course_id: int, filename: str, content: bytes,
+def _index_past_exam(job_id: str, document_id: str, course_id: int, filename: str, content: bytes,
                      enabled: bool, started: float) -> IndexResponse:
     """Store a past paper's structure for /exam. The paper is never embedded.
 
@@ -230,6 +366,7 @@ def _index_past_exam(document_id: str, course_id: int, filename: str, content: b
     indexed_course = document_course(document_id)
     if indexed_course is not None and indexed_course != course_id:
         raise HTTPException(409, f"Document '{document_id}' belongs to another course.")
+    index_jobs.update(job_id, stage="extracting", progress=10)
     try:
         sections = extract_sections(filename, content)
     except DocumentParseError as exc:
@@ -240,6 +377,7 @@ def _index_past_exam(document_id: str, course_id: int, filename: str, content: b
     blueprint = blueprints.stored_blueprint(course_id, document_id, sha256)
     reused = blueprint is not None
     if blueprint is None:
+        index_jobs.update(job_id, stage="analysing", progress=30)
         analysis_started = time.perf_counter()
         try:
             blueprint = blueprints.analyse_paper(filename, sections)
@@ -254,15 +392,17 @@ def _index_past_exam(document_id: str, course_id: int, filename: str, content: b
                     "duration_ms=%.2f", document_id, len(blueprint.sections),
                     blueprint.question_count(), (time.perf_counter() - analysis_started) * 1000)
 
-    # Claim the id first: a concurrent upload of the same id to another course loses here (409)
-    # before anything of this course is removed.
-    try:
-        blueprints.save_blueprint(course_id, document_id, filename, sha256, blueprint, enabled)
-    except blueprints.BlueprintConflict as exc:
-        raise HTTPException(409, str(exc)) from exc
-    # A past paper must never be searchable: drop any earlier course-material copy.
-    removed = delete_document(document_id, course_id)
-    document_images.delete_document_images(course_id, document_id)
+    with index_jobs.document_lock(document_id):
+        index_jobs.check(job_id)
+        # Claim the id first: a concurrent upload of the same id to another course loses here (409)
+        # before anything of this course is removed.
+        try:
+            blueprints.save_blueprint(course_id, document_id, filename, sha256, blueprint, enabled)
+        except blueprints.BlueprintConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        # A past paper must never be searchable: drop any earlier course-material copy.
+        removed = delete_document(document_id, course_id)
+        document_images.delete_document_images(course_id, document_id)
     logger.info("document.index.finish document=%s role=past_exam reused=%s removed_chunks=%s "
                 "total_ms=%.2f", document_id, reused, removed, (time.perf_counter() - started) * 1000)
     return IndexResponse(
@@ -349,11 +489,16 @@ def remove_document(document_id: str, course_id: int):
     """Delete every chunk of a document, scoped to its course (404 if none matched).
 
     A past exam paper has no chunks; deleting it removes its stored structure.
+    Indexing runs of the document in progress are cancelled first, and the
+    delete waits for a run that is already writing, so no run can re-create
+    the document afterwards.
     """
+    index_jobs.cancel_document(document_id, course_id)
     try:
-        count = delete_document(document_id, course_id)
-        document_images.delete_document_images(course_id, document_id)
-        had_blueprint = blueprints.delete_blueprint(course_id, document_id)
+        with index_jobs.document_lock(document_id):
+            count = delete_document(document_id, course_id)
+            document_images.delete_document_images(course_id, document_id)
+            had_blueprint = blueprints.delete_blueprint(course_id, document_id)
     except Exception as exc:
         logger.exception("document.delete.error document=%s course=%s", document_id, course_id)
         raise HTTPException(500, "Deletion failed. Check the backend logs for details.") from exc

@@ -59,7 +59,9 @@ async def warm_vector_store():
 
 
 async def sweep_generated_files():
-    """Delete expired temporary files (study sheet PDFs) now and then every few minutes."""
+    """Delete expired temporary files (study sheet PDFs) and finished indexing job
+    records now and then every few minutes."""
+    from app.services import index_jobs
     from app.services.temp_files import cleanup_expired
 
     while True:
@@ -67,14 +69,25 @@ async def sweep_generated_files():
             await asyncio.to_thread(cleanup_expired)
         except Exception:
             request_logger.exception("generated_files.cleanup_failed")
+        try:
+            await asyncio.to_thread(index_jobs.cleanup_expired)
+        except Exception:
+            request_logger.exception("index_jobs.cleanup_failed")
         await asyncio.sleep(max(30, get_settings().generated_files_cleanup_seconds))
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     """Warm up Chroma before serving traffic, sweep expired generated files in the
-    background, and stop the sweeper and the retrieval thread pool on shutdown."""
+    background, and stop the sweeper and the retrieval thread pool on shutdown.
+    Indexing jobs a previous process left unfinished are marked failed."""
+    from app.services import index_jobs
+
     await warm_vector_store()
+    try:
+        await asyncio.to_thread(index_jobs.recover_interrupted)
+    except Exception:
+        request_logger.exception("startup.index_jobs.recover_failed")
     sweeper = asyncio.create_task(sweep_generated_files())
     yield
     sweeper.cancel()
@@ -86,6 +99,7 @@ async def lifespan(_app: FastAPI):
 
     stopped = shutdown_retrieval_executor()
     request_logger.info("shutdown.retrieval_executor stopped=%s", stopped)
+    request_logger.info("shutdown.indexing_executor stopped=%s", index_jobs.shutdown())
 
 
 app = FastAPI(

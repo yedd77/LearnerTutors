@@ -149,6 +149,11 @@ class Settings(BaseSettings):
     max_upload_mb: int = 20
     max_pages: int = 300
     max_chunks: int = 2000
+    # Background indexing (POST /documents/index-jobs): worker threads, how many
+    # jobs may wait (more is 429), and how long finished job records are kept.
+    indexing_workers: int = 1
+    indexing_queue_limit: int = 20
+    index_job_ttl_hours: int = 24
     tunnel_url: str = "http://localhost:8000"
 
     model_config = SettingsConfigDict(

@@ -73,6 +73,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `CHROMA_PATH` / `CHROMA_COLLECTION` | `./storage/chroma` / `ragassistant_chunks` | Vector store location and name prefix |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | 900 / 150 | Characters per chunk. Changing these needs a re-index |
 | `MAX_UPLOAD_MB` / `MAX_PAGES` / `MAX_CHUNKS` | 20 / 300 / 2000 | Upload limits |
+| `INDEXING_WORKERS` / `INDEXING_QUEUE_LIMIT` / `INDEX_JOB_TTL_HOURS` | 1 / 20 / 24 | Background indexing: worker threads, waiting jobs before 429, hours finished job records are kept |
 | `RETRIEVAL_WORKERS` | 64 | Thread pool for synchronous Chroma and embedding calls |
 | `LANGSMITH_TRACING` | `false` | Keep this off unless you're allowed to send student questions to LangSmith |
 | `LOG_LEVEL` / `APP_ENV` | `INFO` / `development` | `APP_ENV=production` hides `/docs` |
