@@ -113,12 +113,13 @@ def test_retrieval_disabled_at_upload(client, auth):
 
 def test_indexing_failure_is_502(client, auth, monkeypatch):
     def boom(*args, **kwargs):
-        raise RuntimeError("embedding provider down")
+        raise RuntimeError("embedding provider down: secret-body")
 
     monkeypatch.setattr(documents_api, "index_document", boom)
     response = upload(client, auth)
     assert response.status_code == 502
     assert "Indexing failed" in response.json()["detail"]
+    assert "secret-body" not in response.json()["detail"]
 
 
 # --------------------------------------------------------------------------- suggestions

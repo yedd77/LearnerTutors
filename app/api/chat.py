@@ -391,10 +391,11 @@ async def ask(request: ChatRequest, http_request: Request):
         raise
     except ProviderError as exc:
         logger.exception("chat.provider_error id=%s", request_id)
-        raise HTTPException(502, str(exc)) from exc
+        # The full message (upstream body, SDK text) is in the log above, not the response.
+        raise HTTPException(502, exc.public_message) from exc
     except ValueError as exc:
         logger.warning("chat.validation_error id=%s error=%s", request_id, exc)
         raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         logger.exception("chat.error id=%s", request_id)
-        raise HTTPException(500, f"RAG request failed: {exc}") from exc
+        raise HTTPException(500, f"RAG request failed (request {request_id}).") from exc

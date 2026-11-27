@@ -34,11 +34,16 @@ class ProviderError(RuntimeError):
     ``retryable`` is True for temporary failures (429, 5xx, timeouts, connection
     errors), where trying a fallback model can help; configuration errors such
     as a bad key or unknown model are never retryable.
+
+    ``public_message`` is what API clients may see. It defaults to the full
+    message; errors that embed an upstream response body or SDK exception text
+    pass a shorter one, so provider internals stay in the server logs.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, public_message: str | None = None):
         super().__init__(message)
         self.retryable = retryable
+        self.public_message = public_message or message
 
 
 class _Labels(NamedTuple):
@@ -306,9 +311,11 @@ def _langchain_error(exc: Exception, provider: str, labels: _Labels) -> Provider
     status, body = _http_details(exc)
     if status is not None:
         return ProviderError(f"{provider} returned HTTP {status}: {body}",
-                             retryable=status in _RETRYABLE_STATUSES or status >= 500)
+                             retryable=status in _RETRYABLE_STATUSES or status >= 500,
+                             public_message=f"{provider} returned HTTP {status}.")
     return ProviderError(f"{provider} {labels.failed}: {type(exc).__name__}: {exc}",
-                         retryable=_is_connection_failure(exc))
+                         retryable=_is_connection_failure(exc),
+                         public_message=f"{provider} {labels.failed}.")
 
 
 async def _with_fallback(call, provider: str | None, model: str | None,
@@ -459,7 +466,8 @@ async def _structured_once(provider: str, model: str, messages: list[dict[str, s
         return schema.model_validate_json(_FENCE.sub("", text))
     except (ValidationError, ValueError) as exc:
         raise ProviderError(
-            f"{provider} returned malformed structured output: {str(exc)[:500]}"
+            f"{provider} returned malformed structured output: {str(exc)[:500]}",
+            public_message=f"{provider} returned malformed structured output.",
         ) from exc
 
 

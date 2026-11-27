@@ -401,7 +401,8 @@ def test_chat_endpoint_returns_502_on_provider_error(client, auth, configure, fa
     fake_models.use(lambda: FakeLLM(error=openai_status_error(429, "rate limited")))
     response = client.post("/api/v1/chat", headers=auth, json=chat_body("What is photosynthesis?"))
     assert response.status_code == 502
-    assert response.json()["detail"] == "openai returned HTTP 429: rate limited"
+    # The upstream body stays in the server log; the client sees provider and status only.
+    assert response.json()["detail"] == "openai returned HTTP 429."
 
 
 def test_cancellation_propagates(configure, fake_models):
