@@ -156,7 +156,8 @@ def index_upload(
         logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
         # The failed reindex removed the old chunks; remove the old images too.
         document_images.delete_document_images(course_id, document_id)
-        raise HTTPException(502, f"Indexing failed: {exc}") from exc
+        # Details (provider response bodies, store errors) are logged above, not returned.
+        raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
 
     logger.info(
         "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
@@ -338,7 +339,7 @@ def generate_one_suggestion(
         raise HTTPException(502, f"Suggestion generation failed: {exc}") from exc
     except Exception as exc:
         logger.exception("Single suggestion generation failed for document %s slot %s", document_id, slot)
-        raise HTTPException(502, f"Suggestion generation failed: {exc}") from exc
+        raise HTTPException(502, "Suggestion generation failed. Please try again later.") from exc
 
     return {"document_id": document_id, "slot": slot, "suggestion": suggestion}
 
@@ -354,7 +355,8 @@ def remove_document(document_id: str, course_id: int):
         document_images.delete_document_images(course_id, document_id)
         had_blueprint = blueprints.delete_blueprint(course_id, document_id)
     except Exception as exc:
-        raise HTTPException(500, f"Deletion failed: {exc}") from exc
+        logger.exception("document.delete.error document=%s course=%s", document_id, course_id)
+        raise HTTPException(500, "Deletion failed. Check the backend logs for details.") from exc
     if count == 0 and not had_blueprint:
         raise HTTPException(404, "Document not found in this course.")
     return DeleteResponse(document_id=document_id, deleted_chunks=count, status="deleted")

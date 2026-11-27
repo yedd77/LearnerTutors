@@ -206,11 +206,19 @@ def test_illustration_failure_does_not_fail_the_answer(client, auth, stub_genera
 
 
 # --------------------------------------------------------------------------- errors
-def test_provider_error_is_502_with_its_message(client, auth, stub_generation, bio):
-    stub_generation.error = ProviderError("openai returned HTTP 429: rate limited")
+def test_provider_error_is_502_with_its_public_message(client, auth, stub_generation, bio):
+    stub_generation.error = ProviderError("openai returned HTTP 429: rate limited",
+                                          public_message="openai returned HTTP 429.")
     response = ask(client, auth)
     assert response.status_code == 502
-    assert "rate limited" in response.json()["detail"]
+    assert response.json()["detail"] == "openai returned HTTP 429."
+
+
+def test_provider_error_without_public_message_keeps_its_message(client, auth, stub_generation, bio):
+    stub_generation.error = ProviderError("GEMINI_API_KEY is not configured.")
+    response = ask(client, auth)
+    assert response.status_code == 502
+    assert response.json()["detail"] == "GEMINI_API_KEY is not configured."
 
 
 def test_unexpected_error_is_500(client, auth, stub_generation, bio):
@@ -218,6 +226,7 @@ def test_unexpected_error_is_500(client, auth, stub_generation, bio):
     response = ask(client, auth)
     assert response.status_code == 500
     assert response.json()["detail"].startswith("RAG request failed")
+    assert "boom" not in response.json()["detail"]
 
 
 def test_unknown_tool_id_is_422(client, auth, stub_generation):
