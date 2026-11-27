@@ -89,6 +89,43 @@ def test_pdf_page_limit(configure):
         extract_sections("a.pdf", make_pdf(["one", "two", "three"]))
 
 
+def make_pdf_with_margins(bodies: list[str], header: str | None, footer: str | None,
+                          title_size: float | None = None) -> bytes:
+    """A4 pages with an optional header near the top and "<footer> n" near the bottom."""
+    doc = fitz.open()
+    for n, body in enumerate(bodies, 1):
+        page = doc.new_page(width=595, height=842)
+        if header:
+            page.insert_text((72, 30), header, fontsize=title_size or 9)
+        page.insert_text((72, 300), body, fontsize=11)
+        if footer:
+            page.insert_text((72, 820), f"{footer} {n}", fontsize=9)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_pdf_running_headers_and_footers_are_removed():
+    bodies = ["Enzymes lower activation energy.", "Substrates bind the active site.",
+              "Inhibitors block enzymes.", "Temperature changes the rate."]
+    sections = extract_sections("a.pdf", make_pdf_with_margins(bodies, "BIO101 Dr Lee", "Page"))
+    assert [s["text"] for s in sections] == bodies
+
+
+def test_pdf_margin_lines_are_kept_in_short_documents():
+    sections = extract_sections("a.pdf", make_pdf_with_margins(["One.", "Two."], "BIO101", "Page"))
+    text = "\n".join(s["text"] for s in sections)
+    assert text.count("BIO101") == 2 and "Page 1" in text and "Page 2" in text
+
+
+def test_pdf_large_repeated_title_at_the_top_is_kept():
+    # A slide deck exported to PDF can repeat a heading-sized title on every page.
+    bodies = ["Point one about cells.", "Point two about cells.", "Point three about cells."]
+    sections = extract_sections("a.pdf", make_pdf_with_margins(bodies, "Cell Biology", None, title_size=20))
+    assert all(s["text"].startswith("Cell Biology") for s in sections)
+    assert all(s.get("heading") == "Cell Biology" for s in sections)
+
+
 def test_pdf_with_no_text_reports_ocr_hint():
     with pytest.raises(DocumentParseError, match="No extractable text"):
         extract_sections("scan.pdf", make_pdf(["", ""]))
