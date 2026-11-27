@@ -22,6 +22,10 @@ _HEADING_MAX_WORDS = 15
 _HEADING_MAX_CHARS = 200
 _MD_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 _MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# PDF running headers/footers: lines in the top/bottom band of the page that repeat
+# on at least half the pages of a document this long.
+_RUNNING_BAND = 0.08
+_RUNNING_MIN_PAGES = 3
 # Embedded images: a caption line near the image, and a cap on candidates per
 # document (document_images filters size/repeats further before storing).
 _CAPTION = re.compile(r"^(?:fig(?:ure)?\.?|table|diagram|chart|graph|illustration)\s*[\dIVX]*[.:)\-\s]",
@@ -330,13 +334,55 @@ def _vector_figures(page, items: list[tuple], page_number: int, images: "_Images
     return result
 
 
+def _margin_key(text: str) -> str:
+    """Compare running headers/footers ignoring digits: "Page 3 of 9" == "Page 4 of 9"."""
+    return re.sub(r"\d+", "#", " ".join(text.lower().split()))
+
+
+def _strip_running_lines(pages: list[list[tuple]], heights: list[float]) -> list[list[tuple]]:
+    """Remove page headers and footers (course code, lecturer, "Page n") repeated across pages.
+
+    A line is removed only when it sits in the top or bottom band of the page,
+    is not larger than body text (so slide titles and headings stay), and the
+    same line (digits ignored) appears on at least half of the pages of a
+    document of at least _RUNNING_MIN_PAGES pages.
+    """
+    if len(pages) < _RUNNING_MIN_PAGES:
+        return pages
+    sizes: Counter = Counter()
+    for items in pages:
+        for item in items:
+            if item[0] == "text" and item[1]:
+                sizes[round(item[2], 1)] += len(item[1])
+    body_size = sizes.most_common(1)[0][0] if sizes else 0.0
+
+    def in_margin(item: tuple, height: float) -> bool:
+        if item[0] != "text" or not item[1] or item[3] is None or not height:
+            return False
+        if body_size and item[2] > body_size * 1.05:
+            return False
+        top, bottom = item[3][1], item[3][3]
+        return bottom <= height * _RUNNING_BAND or top >= height * (1 - _RUNNING_BAND)
+
+    seen: Counter = Counter()
+    for items, height in zip(pages, heights):
+        seen.update({_margin_key(item[1]) for item in items if in_margin(item, height)})
+    repeated = {key for key, count in seen.items() if count * 2 >= len(pages)}
+    if not repeated:
+        return pages
+    return [[item for item in items if not (in_margin(item, height) and _margin_key(item[1]) in repeated)]
+            for items, height in zip(pages, heights)]
+
+
 def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
     """One section per page, split further where a heading starts, with image positions.
 
+    Running headers and footers are removed first (see _strip_running_lines).
     Headings are lines whose font is at least 1.2x the document's most common
     (body) size. The current heading carries over to the following pages.
     """
     pages: list[list[tuple]] = []
+    heights: list[float] = []
     sizes: Counter = Counter()
     for n, page in enumerate(pdf, 1):
         if n > max_pages:
@@ -356,10 +402,16 @@ def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
                 text = "".join(span["text"] for span in line["spans"]).strip()
                 size = max(float(span.get("size", 0)) for span in spans)
                 items.append(("text", text, size, tuple(line.get("bbox") or (0, 0, 0, 0))))
-                sizes[round(size, 1)] += len(text)
             if items and items[-1][0] == "text" and items[-1][1]:
                 items.append(("text", "", 0.0, None))      # block boundary
         pages.append(_vector_figures(page, items, n, images))
+        heights.append(float(page.rect.height))
+
+    pages = _strip_running_lines(pages, heights)
+    for items in pages:
+        for item in items:
+            if item[0] == "text" and item[1]:
+                sizes[round(item[2], 1)] += len(item[1])
 
     body_size = sizes.most_common(1)[0][0] if sizes else 0.0
     sections: list[dict] = []
