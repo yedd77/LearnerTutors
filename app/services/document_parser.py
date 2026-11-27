@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import fitz
 from docx import Document
+from docx.text.paragraph import Paragraph as DocxParagraph
 from pptx import Presentation
 from app.config import get_settings
 
@@ -20,6 +21,7 @@ _PDF_HEADING_SCALE = 1.2
 _HEADING_MAX_WORDS = 15
 _HEADING_MAX_CHARS = 200
 _MD_HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_MD_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 # Embedded images: a caption line near the image, and a cap on candidates per
 # document (document_images filters size/repeats further before storing).
 _CAPTION = re.compile(r"^(?:fig(?:ure)?\.?|table|diagram|chart|graph|illustration)\s*[\dIVX]*[.:)\-\s]",
@@ -400,8 +402,43 @@ def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
     return [s for s in sections if s["text"] or s.get("images")]
 
 
+def _table_rows(table) -> list[str]:
+    """Table rows as ``a | b | c``; a merged cell (repeated by python-docx) is written once."""
+    rows = []
+    for row in table.rows:
+        cells, seen = [], set()
+        for cell in row.cells:
+            if id(cell._tc) in seen:
+                continue
+            seen.add(id(cell._tc))
+            cells.append(" ".join(cell.text.split()))
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return rows
+
+
+def _table_groups(rows: list[str]) -> list[str]:
+    """A table as one text, or as row groups that fit a chunk, each starting with the header row.
+
+    The first row is taken as the header. Repeating it keeps the column names
+    next to every row a chunk retrieves, instead of only in the first chunk.
+    """
+    size = max(200, get_settings().chunk_size)          # the chunker's effective size
+    if len("\n".join(rows)) <= size or len(rows) < 3:
+        return ["\n".join(rows)] if rows else []
+    header, groups, current = rows[0], [], [rows[0]]
+    for row in rows[1:]:
+        if len(current) > 1 and len("\n".join(current + [row])) > size:
+            groups.append("\n".join(current))
+            current = [header]
+        current.append(row)
+    groups.append("\n".join(current))
+    return groups
+
+
 def _docx_sections(doc, images: _Images) -> list[dict]:
-    """Paragraphs split at Heading/Title styles, then table rows as ``a | b | c``; inline images kept."""
+    """Paragraphs split at Heading/Title styles; tables (rows as ``a | b | c``) and inline
+    images stay where they appear in the document."""
     sections: list[dict] = []
     heading: str | None = None
     parts: list[str] = []
@@ -413,7 +450,15 @@ def _docx_sections(doc, images: _Images) -> list[dict]:
             parts.clear()
             found.clear()
 
-    for paragraph in doc.paragraphs:
+    for block in doc.iter_inner_content():
+        if not isinstance(block, DocxParagraph):
+            # A table is its own section (or several, see _table_groups) under the
+            # current heading, so a chunk never holds rows without their header.
+            flush()
+            for group in _table_groups(_table_rows(block)):
+                sections.append(_section(None, group, heading))
+            continue
+        paragraph = block
         text = paragraph.text.strip()
         style = (paragraph.style.name if paragraph.style is not None else "") or ""
         if text and (style.startswith("Heading") or style == "Title"):
@@ -429,11 +474,6 @@ def _docx_sections(doc, images: _Images) -> list[dict]:
             occurrence = images.make(getattr(part, "blob", b""), len("\n".join(parts)), caption, None)
             if occurrence:
                 found.append(occurrence)
-    for table in doc.tables:
-        for row in table.rows:
-            cells = [c.text.strip() for c in row.cells]
-            if any(cells):
-                parts.append(" | ".join(cells))
     flush()
     return sections
 
@@ -466,10 +506,14 @@ def _pptx_sections(pres, images: _Images) -> list[dict]:
 
 
 def _markdown_sections(text: str) -> list[dict]:
-    """Split Markdown at ``#`` headings; each section keeps its heading line."""
+    """Split Markdown at ``#`` headings; each section keeps its heading line.
+
+    ``#`` lines inside fenced code blocks (``` or ~~~) are code comments, not headings.
+    """
     sections: list[dict] = []
     heading: str | None = None
     lines: list[str] = []
+    fence: str | None = None                    # the open fence's marker, e.g. "```"
 
     def flush() -> None:
         body = "\n".join(lines).strip()
@@ -478,7 +522,13 @@ def _markdown_sections(text: str) -> list[dict]:
         lines.clear()
 
     for line in text.splitlines():
-        match = _MD_HEADING.match(line)
+        marker = _MD_FENCE.match(line)
+        if marker:
+            if fence is None:
+                fence = marker.group(1)
+            elif marker.group(1).startswith(fence) and not line.strip()[len(marker.group(1)):].strip():
+                fence = None                    # a closing fence has no info string
+        match = None if fence or marker else _MD_HEADING.match(line)
         if match:
             flush()
             heading = match.group(1)
@@ -494,7 +544,9 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
       where a larger-font heading starts.
     - PPTX: one section per slide, including text frames and table rows; the
       slide title (if any) is the heading.
-    - DOCX: paragraphs split at Heading/Title styles, then table rows as ``a | b | c``.
+    - DOCX: paragraphs split at Heading/Title styles; each table is its own section
+      (rows as ``a | b | c``) in document order, split into row groups that repeat
+      the header row when it is longer than one chunk.
     - MD: split at ``#`` headings. TXT: a single section. Both decoded as UTF-8
       (a BOM is ignored).
 

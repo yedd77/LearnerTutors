@@ -55,6 +55,22 @@ def test_text_and_markdown(name):
     assert sections == [expected]
 
 
+def test_markdown_comments_in_code_fences_are_not_headings():
+    text = ("# Loops\n\nA for loop repeats.\n\n```python\n# compute the mean\nm = sum(xs) / len(xs)\n"
+            "```\n\n~~~\n## not a heading either\n~~~\n\n# Functions\n\nA function is reusable.")
+    sections = extract_sections("notes.md", text.encode("utf-8"))
+    assert [s["heading"] for s in sections] == ["Loops", "Functions"]
+    assert "# compute the mean" in sections[0]["text"]
+    assert "## not a heading either" in sections[0]["text"]
+
+
+def test_markdown_fence_closes_only_on_a_matching_bare_marker():
+    # "```js" inside an open ```` fence is code; a tilde line does not close a backtick fence.
+    text = "````\n```js\n~~~\n# still code\n````\n# Real heading\nbody"
+    sections = extract_sections("notes.md", text.encode("utf-8"))
+    assert [s.get("heading") for s in sections] == [None, "Real heading"]
+
+
 def test_utf8_bom_is_removed():
     sections = extract_sections("a.txt", b"\xef\xbb\xbfhello")
     assert sections[0]["text"] == "hello"
@@ -82,10 +98,56 @@ def test_docx_paragraphs_and_tables():
     sections = extract_sections(
         "a.docx", make_docx(["Intro paragraph", "Second"], table=[["Term", "Meaning"], ["ATP", "Energy"]]),
     )
-    assert len(sections) == 1 and sections[0]["page"] is None
-    text = sections[0]["text"]
-    assert "Intro paragraph" in text and "Second" in text
-    assert "Term | Meaning" in text and "ATP | Energy" in text
+    assert [s["page"] for s in sections] == [None, None]
+    assert sections[0]["text"] == "Intro paragraph\nSecond"
+    assert sections[1]["text"] == "Term | Meaning\nATP | Energy"
+
+
+def test_docx_tables_stay_in_document_order_under_their_heading():
+    doc = Document()
+    doc.add_heading("Enzymes", level=1)
+    doc.add_paragraph("Enzymes speed up reactions.")
+    grid = doc.add_table(rows=2, cols=2)
+    for c, value in enumerate(["Enzyme", "Substrate"]):
+        grid.cell(0, c).text = value
+    for c, value in enumerate(["Amylase", "Starch"]):
+        grid.cell(1, c).text = value
+    doc.add_heading("Cells", level=1)
+    doc.add_paragraph("Cells are the unit of life.")
+    buffer = BytesIO()
+    doc.save(buffer)
+
+    sections = extract_sections("a.docx", buffer.getvalue())
+    assert [(s.get("heading"), s["text"]) for s in sections] == [
+        ("Enzymes", "Enzymes\nEnzymes speed up reactions."),
+        ("Enzymes", "Enzyme | Substrate\nAmylase | Starch"),
+        ("Cells", "Cells\nCells are the unit of life."),
+    ]
+
+
+def test_long_docx_table_repeats_its_header_in_every_group(configure):
+    configure(CHUNK_SIZE="200")
+    rows = [["Drug", "Target"]] + [[f"drug{i:02d} long name", f"receptor {i:02d}"] for i in range(30)]
+    sections = extract_sections("a.docx", make_docx([], table=rows))
+    assert len(sections) > 1
+    for section in sections:
+        assert section["text"].startswith("Drug | Target\n") and len(section["text"]) <= 200
+    body = [line for s in sections for line in s["text"].split("\n")[1:]]
+    assert body == [f"drug{i:02d} long name | receptor {i:02d}" for i in range(30)]
+
+
+def test_docx_merged_cells_are_written_once():
+    doc = Document()
+    grid = doc.add_table(rows=2, cols=3)
+    merged = grid.cell(0, 0).merge(grid.cell(0, 1))
+    merged.text = "Group"
+    grid.cell(0, 2).text = "Value"
+    for c, value in enumerate(["a", "b", "c"]):
+        grid.cell(1, c).text = value
+    buffer = BytesIO()
+    doc.save(buffer)
+    sections = extract_sections("a.docx", buffer.getvalue())
+    assert sections[0]["text"] == "Group | Value\na | b | c"
 
 
 def test_pptx_slides_are_numbered_and_empty_slides_skipped():
