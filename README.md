@@ -73,6 +73,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `CHROMA_PATH` / `CHROMA_COLLECTION` | `./storage/chroma` / `ragassistant_chunks` | Vector store location and name prefix |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | 900 / 150 | Characters per chunk. Changing these needs a re-index |
 | `MAX_UPLOAD_MB` / `MAX_PAGES` / `MAX_CHUNKS` | 20 / 300 / 2000 | Upload limits |
+| `PDF_OCR_ENABLED` / `PDF_OCR_LANGUAGE` / `PDF_OCR_DPI` / `PDF_OCR_MAX_PAGES` | false / eng / 300 / 50 | OCR for PDF pages without a text layer (needs Tesseract; about 1-3 s per page) |
 | `INDEXING_WORKERS` / `INDEXING_QUEUE_LIMIT` / `INDEX_JOB_TTL_HOURS` | 1 / 20 / 24 | Background indexing: worker threads, waiting jobs before 429, hours finished job records are kept |
 | `RETRIEVAL_WORKERS` | 64 | Thread pool for synchronous Chroma and embedding calls |
 | `LANGSMITH_TRACING` | `false` | Keep this off unless you're allowed to send student questions to LangSmith |
@@ -88,7 +89,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 - `GET /ready`: opens Chroma and returns the indexed chunk count, or `503` if the vector store is unavailable.
 - `GET /docs`: interactive API reference (not available when `APP_ENV=production`).
 
-All `/api/v1/*` routes require the `X-RAG-API-Key: <RAG_API_KEY>` header. Supported upload formats are PDF, DOCX, PPTX, TXT and Markdown. Scanned PDFs need OCR first.
+All `/api/v1/*` routes require the `X-RAG-API-Key: <RAG_API_KEY>` header. Supported upload formats are PDF, DOCX, PPTX, TXT and Markdown. Scanned PDFs are read only when `PDF_OCR_ENABLED=true` and Tesseract (with the language data for `PDF_OCR_LANGUAGE`) is installed on the server.
 
 ## Test
 

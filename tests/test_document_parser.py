@@ -126,6 +126,71 @@ def test_pdf_large_repeated_title_at_the_top_is_kept():
     assert all(s.get("heading") == "Cell Biology" for s in sections)
 
 
+OCR_MARKER = object()
+
+
+@pytest.fixture
+def fake_ocr(monkeypatch):
+    """Stub Tesseract: every OCR'd page reads "Scanned text on page <n>."; records calls."""
+    calls = []
+    real_get_text = fitz.Page.get_text
+
+    def get_textpage_ocr(self, **kwargs):
+        calls.append((self.number + 1, kwargs))
+        return OCR_MARKER
+
+    def get_text(self, option="text", *args, textpage=None, **kwargs):
+        if textpage is OCR_MARKER:
+            span = {"text": f"Scanned text on page {self.number + 1}.", "size": 11.0}
+            return {"blocks": [
+                {"type": 0, "lines": [{"spans": [span], "bbox": (72, 300, 400, 315)}]},
+                {"type": 1, "bbox": (0, 0, 595, 842), "image": b"scan"},
+            ]}
+        return real_get_text(self, option, *args, textpage=textpage, **kwargs)
+
+    monkeypatch.setattr(fitz.Page, "get_textpage_ocr", get_textpage_ocr)
+    monkeypatch.setattr(fitz.Page, "get_text", get_text)
+    return calls
+
+
+def test_scanned_pdf_with_ocr_off_says_so(configure):
+    configure(PDF_OCR_ENABLED="false")
+    with pytest.raises(DocumentParseError, match="turned off"):
+        extract_sections("scan.pdf", make_pdf(["", ""]))
+
+
+def test_scanned_pages_are_recognised_when_ocr_is_on(configure, fake_ocr):
+    configure(PDF_OCR_ENABLED="true", PDF_OCR_LANGUAGE="eng+msa", PDF_OCR_DPI="200")
+    sections = extract_sections("scan.pdf", make_pdf(["Typed page.", "", ""]))
+    assert [(s["page"], s["text"]) for s in sections] == [
+        (1, "Typed page."), (2, "Scanned text on page 2."), (3, "Scanned text on page 3.")]
+    # Only pages without a text layer are OCR'd, with the configured language and resolution.
+    assert [page for page, _ in fake_ocr] == [2, 3]
+    assert fake_ocr[0][1] == {"language": "eng+msa", "dpi": 200, "full": True}
+    assert not any(s.get("images") for s in sections)       # the scan itself is not a figure
+
+
+def test_ocr_stops_at_the_page_cap(configure, fake_ocr):
+    configure(PDF_OCR_ENABLED="true", PDF_OCR_MAX_PAGES="1")
+    sections = extract_sections("scan.pdf", make_pdf(["", "", ""]))
+    assert [s["page"] for s in sections] == [1]
+    assert len(fake_ocr) == 1
+
+
+def test_missing_tesseract_is_reported(configure, monkeypatch):
+    configure(PDF_OCR_ENABLED="true")
+    calls = []
+
+    def no_tesseract(self, **kwargs):
+        calls.append(self.number)
+        raise RuntimeError("No tessdata specified and Tesseract is not installed")
+
+    monkeypatch.setattr(fitz.Page, "get_textpage_ocr", no_tesseract)
+    with pytest.raises(DocumentParseError, match="not available on the server"):
+        extract_sections("scan.pdf", make_pdf(["", "", ""]))
+    assert len(calls) == 1                                   # not retried on every page
+
+
 def test_pdf_with_no_text_reports_ocr_hint():
     with pytest.raises(DocumentParseError, match="No extractable text"):
         extract_sections("scan.pdf", make_pdf(["", ""]))

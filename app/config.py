@@ -149,6 +149,13 @@ class Settings(BaseSettings):
     max_upload_mb: int = 20
     max_pages: int = 300
     max_chunks: int = 2000
+    # OCR for scanned PDF pages (pages with no text layer). Needs Tesseract
+    # installed on the server (with the language data). Off by default; OCR is
+    # slow (about 1-3 s per page), so use it with background indexing.
+    pdf_ocr_enabled: bool = False
+    pdf_ocr_language: str = "eng"
+    pdf_ocr_dpi: int = 300
+    pdf_ocr_max_pages: int = 50
     # Background indexing (POST /documents/index-jobs): worker threads, how many
     # jobs may wait (more is 429), and how long finished job records are kept.
     indexing_workers: int = 1

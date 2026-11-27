@@ -374,9 +374,53 @@ def _strip_running_lines(pages: list[list[tuple]], heights: list[float]) -> list
             for items, height in zip(pages, heights)]
 
 
-def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
+class _Ocr:
+    """OCR for PDF pages without a text layer (scans), via PyMuPDF and Tesseract.
+
+    Off unless ``PDF_OCR_ENABLED``. At most ``PDF_OCR_MAX_PAGES`` pages per
+    document are recognised. If Tesseract is missing or fails, OCR is switched
+    off for the rest of the document and ``unavailable`` is set, so the caller
+    can say why no text was found. Never used for pages that already have text.
+    """
+
+    def __init__(self, settings) -> None:
+        self.enabled = bool(settings.pdf_ocr_enabled)
+        self.language = settings.pdf_ocr_language
+        self.dpi = max(72, int(settings.pdf_ocr_dpi))
+        self.max_pages = max(0, int(settings.pdf_ocr_max_pages))
+        self.pages: list[int] = []               # page numbers that were recognised
+        self.skipped = 0                         # scanned pages over the page cap
+        self.unavailable = False
+
+    def blocks(self, page, page_number: int) -> list[dict] | None:
+        """The page's text blocks from OCR, or None when OCR is off, capped or failing."""
+        if not self.enabled or self.unavailable:
+            return None
+        if len(self.pages) >= self.max_pages:
+            self.skipped += 1
+            return None
+        try:
+            textpage = page.get_textpage_ocr(language=self.language, dpi=self.dpi, full=True)
+            blocks = page.get_text("dict", textpage=textpage).get("blocks", [])
+        except Exception:
+            logger.warning("document.pdf.ocr_unavailable page=%s", page_number, exc_info=True)
+            self.unavailable = True
+            return None
+        self.pages.append(page_number)
+        # Only text: the scanned page itself is not a figure.
+        return [block for block in blocks if block.get("type") == 0]
+
+
+def _has_text(blocks: list[dict]) -> bool:
+    return any(span.get("text", "").strip()
+               for block in blocks if block.get("type") == 0
+               for line in block.get("lines", []) for span in line.get("spans", []))
+
+
+def _pdf_sections(pdf, max_pages: int, images: _Images, ocr: _Ocr | None = None) -> list[dict]:
     """One section per page, split further where a heading starts, with image positions.
 
+    A page without a text layer is recognised with ``ocr`` when it is enabled.
     Running headers and footers are removed first (see _strip_running_lines).
     Headings are lines whose font is at least 1.2x the document's most common
     (body) size. The current heading carries over to the following pages.
@@ -389,7 +433,10 @@ def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
             raise DocumentParseError(f"PDF exceeds the {max_pages}-page limit.")
         # ("text", line, size, bbox) | ("text", "", 0.0, None) block boundary | ("image", block)
         items: list[tuple] = []
-        for block in page.get_text("dict").get("blocks", []):
+        page_blocks = page.get_text("dict").get("blocks", [])
+        if ocr is not None and not _has_text(page_blocks):
+            page_blocks = ocr.blocks(page, n) or page_blocks
+        for block in page_blocks:
             if block.get("type") == 1:
                 items.append(("image", block))
                 continue
@@ -593,7 +640,8 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
     """Return the document's text as ``[{"page", "text", "heading"?, "images"?}, ...]``.
 
     - PDF: one section per page with text (PyMuPDF), up to ``MAX_PAGES``, split
-      where a larger-font heading starts.
+      where a larger-font heading starts. Pages without a text layer are
+      recognised with Tesseract when ``PDF_OCR_ENABLED`` (see _Ocr).
     - PPTX: one section per slide, including text frames and table rows; the
       slide title (if any) is the heading.
     - DOCX: paragraphs split at Heading/Title styles; each table is its own section
@@ -607,18 +655,22 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
     "caption", "page"}``, where ``offset`` is the image's character position in
     ``text``; see document_images for filtering and storage. Raises
     DocumentParseError for unsupported types, parser failures, the page limit,
-    or when no text is found (scanned PDFs need OCR, which is not included).
+    or when no text is found (the message says whether OCR was off or unavailable).
     """
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise DocumentParseError("Supported formats: PDF, DOCX, PPTX, TXT, MD.")
     settings = get_settings()
     images = _Images()
+    ocr = _Ocr(settings)
     sections = []
     try:
         if ext == ".pdf":
             with fitz.open(stream=content, filetype="pdf") as pdf:
-                sections = _pdf_sections(pdf, settings.max_pages, images)
+                sections = _pdf_sections(pdf, settings.max_pages, images, ocr)
+            if ocr.pages or ocr.skipped:
+                logger.info("document.pdf.ocr pages=%s skipped_over_limit=%s",
+                            len(ocr.pages), ocr.skipped)
         elif ext == ".docx":
             sections = _docx_sections(Document(BytesIO(content)), images)
         elif ext == ".pptx":
@@ -632,5 +684,13 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
     except Exception as exc:
         raise DocumentParseError(f"Could not parse '{filename}': {exc}") from exc
     if not any(section["text"] for section in sections):
-        raise DocumentParseError("No extractable text found. Scanned PDF OCR is not included yet.")
+        if ext != ".pdf":
+            raise DocumentParseError("No extractable text found.")
+        if ocr.unavailable:
+            raise DocumentParseError("No extractable text found, and OCR for scanned PDFs is not "
+                                     "available on the server (Tesseract is missing or failed).")
+        if not ocr.enabled:
+            raise DocumentParseError("No extractable text found. Scanned PDFs need OCR, which is "
+                                     "turned off on the server (PDF_OCR_ENABLED).")
+        raise DocumentParseError("No extractable text found, even with OCR.")
     return sections
