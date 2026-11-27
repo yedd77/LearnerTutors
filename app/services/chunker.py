@@ -107,9 +107,39 @@ def _pack(units: list[tuple], size: int, overlap: int) -> tuple[list[str], list[
     return chunks, anchors
 
 
+def _merge_small_sections(sections: list[dict], size: int) -> list[dict]:
+    """Join consecutive sections with the same page and heading while they fit one chunk.
+
+    A heading split or a DOCX table can leave fragments of a few dozen
+    characters that embed poorly. Page and heading must match, so every chunk
+    still cites one page/slide and one section. Image offsets of a joined
+    section are shifted to its new position. The input is not modified.
+    """
+    merged: list[dict] = []
+    for section in sections:
+        previous = merged[-1] if merged else None
+        if (previous is not None
+                and previous.get("page") == section.get("page")
+                and previous.get("heading") == section.get("heading")
+                and len(previous["text"]) + 2 + len(section["text"]) <= size):
+            shift = len(previous["text"]) + 2 if previous["text"] else 0
+            images = list(previous.get("images") or []) + [
+                {**image, "offset": image["offset"] + shift} for image in section.get("images") or []]
+            previous["text"] = (previous["text"] + "\n\n" + section["text"]) if previous["text"] else section["text"]
+            if images:
+                previous["images"] = images
+            continue
+        merged.append(dict(section))
+    return merged
+
+
 # function to chunk text into smaller piece based on the chunk size and overlap
 def chunk_sections(sections: list[dict]) -> list[dict]:
     """Return ``[{"page", "heading", "text", "chunk_index"}]`` chunks of up to CHUNK_SIZE characters.
+
+    Consecutive sections with the same page and heading that fit one chunk
+    together are joined first (see _merge_small_sections), so heading splits
+    and short tables do not become tiny chunks.
 
     Whitespace runs are collapsed first. Text is split into paragraphs and
     sentences and packed into chunks; consecutive chunks of a section repeat
@@ -128,7 +158,7 @@ def chunk_sections(sections: list[dict]) -> list[dict]:
     overlap = max(0, min(s.chunk_overlap, size // 2))
     chunks: list[dict] = []
     before: list[int] = []                      # images before the document's first chunk
-    for section in sections:
+    for section in _merge_small_sections(sections, size):
         base = len(chunks)
         texts, anchors = _pack(_section_units(section, size), size, overlap)
         for part in texts:

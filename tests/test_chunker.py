@@ -53,6 +53,46 @@ def test_tiny_chunk_size_is_raised_to_the_minimum(configure):
     assert max(len(c["text"]) for c in chunks) == 200
 
 
+def test_small_sections_with_same_page_and_heading_are_joined(configure):
+    configure(CHUNK_SIZE="300", CHUNK_OVERLAP="50")
+    sections = [
+        {"page": None, "heading": "Enzymes", "text": "Enzymes speed up reactions."},
+        {"page": None, "heading": "Enzymes", "text": "Enzyme | Substrate\nAmylase | Starch"},
+        {"page": None, "heading": "Cells", "text": "Cells are the unit of life."},
+    ]
+    chunks = chunk_sections(sections)
+    assert [(c["heading"], c["text"]) for c in chunks] == [
+        ("Enzymes", "Enzymes speed up reactions.\n\nEnzyme | Substrate\nAmylase | Starch"),
+        ("Cells", "Cells are the unit of life."),
+    ]
+    assert sections[0]["text"] == "Enzymes speed up reactions."      # input left unchanged
+
+
+def test_sections_on_different_pages_are_never_joined(configure):
+    configure(CHUNK_SIZE="300", CHUNK_OVERLAP="50")
+    chunks = chunk_sections([{"page": 1, "heading": "Intro", "text": "Slide one."},
+                             {"page": 2, "heading": "Intro", "text": "Slide two."}])
+    assert [(c["page"], c["text"]) for c in chunks] == [(1, "Slide one."), (2, "Slide two.")]
+
+
+def test_sections_are_joined_only_while_they_fit_one_chunk(configure):
+    configure(CHUNK_SIZE="200", CHUNK_OVERLAP="0")
+    part = "Word " * 25                          # 125 characters before stripping
+    chunks = chunk_sections([{"page": 1, "text": part}, {"page": 1, "text": part}])
+    assert len(chunks) == 2
+
+
+def test_images_of_a_joined_section_keep_their_position(configure):
+    configure(CHUNK_SIZE="900", CHUNK_OVERLAP="0")
+    chunks = chunk_sections([
+        {"page": 1, "text": "First part."},
+        {"page": 1, "text": "Before. After.", "images": [{"ref": 1, "offset": 8}]},
+    ])
+    # One joined chunk; the image sits inside its new text, so it follows that chunk.
+    assert [c["text"] for c in chunks] == ["First part.\n\nBefore.\nAfter."]
+    assert chunks[0]["image_refs"] == [1]
+
+
 def test_oversized_overlap_is_capped_so_windows_advance(configure):
     configure(CHUNK_SIZE="300", CHUNK_OVERLAP="299")
     chunks = chunk_sections([{"page": 1, "text": TEXT}])
