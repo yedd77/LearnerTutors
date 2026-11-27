@@ -483,17 +483,28 @@ def _pdf_sections(pdf, max_pages: int, images: _Images, ocr: _Ocr | None = None)
             lines.clear()
             placed.clear()
 
+        # True while the lines since the last heading are all heading lines: a title
+        # wrapped over several lines ("Chapter 3" / "Clinical and Social" / "on
+        # Pharmacy Services") is one heading, not three. Never continues across pages.
+        in_heading = False
         for position, item in enumerate(items):
             if item[0] == "image":
                 placed.append((len(lines), (item[1], _caption_near(items, position))))
+                in_heading = False
                 continue
             _, text, size, _bbox = item
             if not text:
                 lines.append("")
                 continue
             if body_size and size >= body_size * _PDF_HEADING_SCALE and _looks_like_heading(text):
-                flush()
-                heading = text
+                if in_heading and heading:
+                    heading = f"{heading} {text}"
+                else:
+                    flush()
+                    heading = text
+                in_heading = True
+            else:
+                in_heading = False
             lines.append(text)
         flush()
     # A page with images but no text still anchors its images; drop text-less
