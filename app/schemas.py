@@ -168,6 +168,30 @@ class PendingAction(BaseModel):
 ChatResponse.model_rebuild()  # resolve the forward references above
 
 
+class IndexJobResponse(BaseModel):
+    """A background indexing job (``POST /documents/index-jobs``, ``GET /documents/index-jobs/{id}``).
+
+    ``status``: queued, processing, ready, failed or cancelled. ``stage`` names
+    the current step (queued, starting, extracting, analysing, embedding,
+    images, suggestions, done, failed, cancelled, interrupted) and ``progress``
+    is 0-100. On failure ``error`` is a client-safe message and ``error_code``
+    the HTTP status the synchronous endpoint would have returned. ``result``
+    is the ``IndexResponse`` body once ready. Timestamps are ISO-8601 UTC.
+    """
+    job_id: str
+    document_id: str
+    course_id: int
+    filename: str
+    status: str
+    stage: str
+    progress: int
+    error: str | None = None
+    error_code: int | None = None
+    result: dict | None = None
+    created_at: str
+    updated_at: str
+
+
 class IndexResponse(BaseModel):
     """Result of indexing a document, including any generated starter suggestions.
 

@@ -14,10 +14,11 @@ from pathlib import Path
 import re
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 import chromadb
 from app.config import get_settings
 from app.services import keyword_index
+from app.services.index_jobs import IndexCancelled
 from app.services.embedding_provider import embed_texts
 
 _client = None
@@ -172,6 +173,9 @@ def index_document(
     owner_id: int,
     chunks: list[dict],
     retrieval_enabled: Optional[bool] = None,
+    *,
+    should_stop: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> int:
     """Embed and store a document's chunks, replacing any previous version; return the count.
 
@@ -179,6 +183,10 @@ def index_document(
     different course. ``retrieval_enabled=None`` keeps the previous flag (or
     True for a new document). If embedding or storage fails part-way, the
     partially written chunks are removed before the error is re-raised.
+
+    ``should_stop`` is checked before each embedding batch; when it returns
+    True the written chunks are removed and IndexCancelled is raised.
+    ``on_progress(done, total)`` is called after each stored batch.
     """
     collection = get_collection()
     document_filter = {"document_id": str(document_id)}
@@ -217,6 +225,8 @@ def index_document(
         # Match the embedding provider's 100-input request batch to avoid
         # paying a full network round-trip for multiple small Chroma writes.
         for offset in range(0, len(chunks), 100):
+            if should_stop is not None and should_stop():
+                raise IndexCancelled()
             batch = chunks[offset:offset + 100]
             vectors = embed_texts(
                 [_embedding_text(filename, chunk.get("heading") or "", chunk["text"]) for chunk in batch],
@@ -255,6 +265,8 @@ def index_document(
             )
 
             total += len(batch)
+            if on_progress is not None:
+                on_progress(total, len(chunks))
     except Exception:
         collection.delete(where=where)
         raise
