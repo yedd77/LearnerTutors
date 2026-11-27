@@ -191,6 +191,27 @@ def test_missing_tesseract_is_reported(configure, monkeypatch):
     assert len(calls) == 1                                   # not retried on every page
 
 
+def test_pdf_title_wrapped_over_several_lines_is_one_heading():
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 100), "Chapter 3", fontsize=20)
+    page.insert_text((72, 130), "Clinical and Social Perspectives", fontsize=20)
+    page.insert_text((72, 160), "on Pharmacy Services", fontsize=20)
+    for i, line in enumerate(["Pharmacists support patients in the community.",
+                              "Clinical pharmacy focuses on patient care and rational use.",
+                              "Services are expanding with prescribing and immunisation."]):
+        page.insert_text((72, 220 + 16 * i), line, fontsize=11)
+    page.insert_text((72, 300), "Adherence", fontsize=16)
+    page.insert_text((72, 330), "Adherence means taking medicines as agreed with the prescriber.", fontsize=11)
+    data = doc.tobytes()
+    doc.close()
+
+    sections = extract_sections("a.pdf", data)
+    assert [s.get("heading") for s in sections] == [
+        "Chapter 3 Clinical and Social Perspectives on Pharmacy Services", "Adherence"]
+    assert sections[0]["text"].startswith("Chapter 3\nClinical and Social Perspectives\non Pharmacy Services")
+
+
 def test_pdf_with_no_text_reports_ocr_hint():
     with pytest.raises(DocumentParseError, match="No extractable text"):
         extract_sections("scan.pdf", make_pdf(["", ""]))
