@@ -167,3 +167,31 @@ def test_options_differing_only_by_an_inner_symbol_are_allowed():
     sections[0]["questions"][0]["options"] = ["x > y", "x < y", "x = y", "x ≥ y"]
     paper = ep.build_paper(draft(sections=sections), PLAN, MATCHES, "cells")
     assert paper.sections[0].questions[0].options[0] == "x > y"
+
+
+def test_no_plan_uses_the_models_structure_with_caps_and_marks():
+    sections = [{"title": "Cells", "question_type": "short_answer",
+                 "questions": [{"text": "Name the organelle that makes ATP.", "marks": 2,
+                                "answer": "Mitochondrion.", "source": "S1"}]}]
+    paper = ep.build_paper(draft(sections=sections), None, MATCHES, "cells")
+    assert paper.structure == "course_material" and not paper.follows_past_papers
+    assert paper.total_marks == 2 and paper.duration_minutes is None
+    assert paper.general_instructions == []
+
+    unmarked = [{**sections[0], "questions": [{**sections[0]["questions"][0], "marks": None}]}]
+    with pytest.raises(ep.ExamPaperInvalid, match="marks"):
+        ep.build_paper(draft(sections=unmarked), None, MATCHES, "cells")
+
+    too_many = [{"title": f"T{i}", "question_type": "short_answer",
+                 "questions": [{"text": f"Question {i}?", "marks": 1, "answer": "a"}]}
+                for i in range(ep.MATERIAL_MAX_SECTIONS + 1)]
+    with pytest.raises(ep.ExamPaperInvalid, match="sections"):
+        ep.build_paper(draft(sections=too_many), None, MATCHES, "cells")
+
+
+def test_no_plan_with_a_requested_structure_is_marked_requested():
+    sections = [{"title": "MCQ", "question_type": "mcq",
+                 "questions": [{"text": "Which is an organelle?", "options": ["a", "b", "c", "d"],
+                                "answer_index": 0}]}]
+    paper = ep.build_paper(draft(custom_structure=True, sections=sections), None, MATCHES, "cells")
+    assert paper.structure == "requested"

@@ -105,8 +105,10 @@ def _details(paper: ExamPaper, styles: _Styles) -> list:
         flow += [Paragraph(f"{number}.&nbsp;&nbsp;{_t(item, styles)}", styles.instruction)
                  for number, item in enumerate(paper.general_instructions, 1)]
         flow.append(Spacer(1, 3 * mm))
-    basis = ("in the format of your lecturer's past papers" if paper.follows_past_papers
-             else "in the structure you asked for")
+    basis = {"past_papers": "in the format of your lecturer's past papers",
+             "requested": "in the structure you asked for",
+             "course_material": "with sections following the topics of your course notes",
+             }[paper.structure]
     flow.append(Paragraph(
         f"Practice paper written by LearnerTutors from your course materials, {basis}. "
         "It is not an official exam and has no answer key.", styles.note))
