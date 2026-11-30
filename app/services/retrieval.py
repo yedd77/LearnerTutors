@@ -88,7 +88,7 @@ def chunk_count(matches: list[dict]) -> int:
 def document_scope(matches: list[dict]) -> tuple[str, str | None] | None:
     """The document (and heading) most hits come from, if at least half do.
 
-    Lets /summarize and /studyguide read that document or section in order
+    Lets /studyguide read that document or section in order
     instead of scattered similar chunks. None when hits are spread out or were
     indexed before chunk positions were stored.
     """

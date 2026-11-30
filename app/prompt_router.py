@@ -29,7 +29,6 @@ _PATTERN_ROUTES: tuple[tuple[str, tuple[str, ...]], ...] = (
         r"mcqs?|multiple.choice questions?|test questions?)\b",
     )),
     ("note_making", (r"\b(?:make|create|prepare|write)\b.{0,60}\b(?:revision notes|study notes|notes)\b",)),
-    ("summarization", (r"\b(?:summari[sz]e|summarise|summary)\b",)),
     ("flashcards", (r"\bflashcards?\b|\bstudy cards\b",)),
     ("practice_quiz", (r"\b(?:practice quiz|quiz me|test me|practice questions)\b",)),
     ("study_guide", (r"\b(?:study guide|revision plan|study plan)\b",)),

@@ -52,16 +52,6 @@ TOOLS: dict[str, ToolDefinition] = {
         top_k=10,
         aliases=("notes", "revision notes", "study notes"),
     ),
-    "summarization": ToolDefinition(
-        id="summarization",
-        label="Summarize material",
-        description="Summarize relevant course material.",
-        prompt_file="summarization.md",
-        command="/summarize",
-        retrieval_mode="course_rag",
-        top_k=10,
-        aliases=("summary", "summarize", "summarise"),
-    ),
     "flashcards": ToolDefinition(
         id="flashcards",
         label="Generate flashcards",
@@ -102,6 +92,10 @@ TOOLS: dict[str, ToolDefinition] = {
         aliases=("study guide", "revision plan"),
     ),
 }
+
+# Tools that were removed. Moodle may still list them in ``disabled_tools``;
+# they are ignored there instead of failing the request.
+REMOVED_TOOL_IDS = frozenset({"summarization"})
 
 # Return a supported tool; reject unknown IDs
 def get_tool(tool_id: str) -> ToolDefinition:

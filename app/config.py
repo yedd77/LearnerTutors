@@ -104,7 +104,7 @@ class Settings(BaseSettings):
     # One LLM call reorders the candidates when more than top_k pass the
     # relevance threshold. Fails open to the fused order.
     rag_rerank: bool = True
-    # /summarize and /studyguide read a whole document (or section) in order
+    # /studyguide reads a whole document (or section) in order
     # when it fits in this many characters.
     summary_context_chars: int = 24000
     # Drop retrieved chunks whose cosine distance is above this value, so off-topic

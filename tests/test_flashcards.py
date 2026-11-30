@@ -239,6 +239,6 @@ def test_provider_failure_while_writing_the_deck_is_a_502(client, auth, card_llm
 
 def test_other_replies_have_no_flashcards_key(client, auth, stub_generation, card_llm):
     material(5)
-    assert "flashcards" not in chat(client, auth, f"/summarize {TOPIC}")
+    assert "flashcards" not in chat(client, auth, f"/studyguide {TOPIC}")
     assert "flashcards" not in chat(client, auth, f"What is {TOPIC}?")
     assert card_llm.calls == []

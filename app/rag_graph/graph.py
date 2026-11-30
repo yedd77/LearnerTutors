@@ -10,7 +10,7 @@ START → classify ─conversational─► conversational_reply ─────�
 
 retrieve: hybrid dense + keyword search for the query and any sub-queries.
 refine: LLM rerank (when more candidates than top_k), cut to top_k, then
-neighbour expansion or, for /summarize and /studyguide, the whole document in order.
+neighbour expansion or, for /studyguide, the whole document in order.
 
 /notes (note_making): grade ─relevant─► refine ─► study_sheet ─► finalize. study_sheet either
 produces StudySheet content (the endpoint renders the PDF) or, when the material is

@@ -141,10 +141,10 @@ def test_sheet_prompt_is_grounded_in_retrieved_course_text(client, auth, sheet_l
 
 def test_other_tools_are_unchanged(client, auth, stub_generation, sheet_llm):
     material(5)
-    body = chat(client, auth, f"/summarize {TOPIC}")
+    body = chat(client, auth, f"/studyguide {TOPIC}")
     assert body["answer"] == "Stubbed answer [S1]." and "download" not in body
     assert sheet_llm.calls == [] and stored_files() == []
-    assert stub_generation.calls[0]["route"].tool.id == "summarization"
+    assert stub_generation.calls[0]["route"].tool.id == "study_guide"
 
 
 # --------------------------------------------------------------------------- insufficient
