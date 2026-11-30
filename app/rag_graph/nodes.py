@@ -27,7 +27,7 @@ MAX_ATTEMPTS_CAP = 3
 
 CONVERSATIONAL_FALLBACK = (
     "Hi! I'm your course assistant. Ask me anything about your course materials, "
-    "and I can also summarise, explain concepts, or make notes, flashcards and practice quizzes."
+    "and I can also explain concepts, or make notes, flashcards and practice quizzes."
 )
 
 
@@ -48,7 +48,7 @@ class Ranking(BaseModel):
 
 
 # Tools that read a whole document/section in order when the hits point to one.
-DOCUMENT_LEVEL_TOOLS = frozenset({"summarization", "study_guide"})
+DOCUMENT_LEVEL_TOOLS = frozenset({"study_guide"})
 MAX_SUB_QUERIES = 2
 RERANK_EXCERPT_CHARS = 600
 
@@ -306,7 +306,7 @@ async def refine(state: RagState, runtime: Runtime[RagContext]) -> dict:
     1. Rerank with one LLM call when more than top_k candidates are relevant
        (RAG_RERANK; fails open to the fused order).
     2. Keep the best top_k.
-    3. /summarize and /studyguide read the dominant document or section in
+    3. /studyguide reads the dominant document or section in
        order when it fits; otherwise the best hits are merged with their
        neighbouring chunks.
     """

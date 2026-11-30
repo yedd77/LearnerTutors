@@ -14,7 +14,6 @@ def test_exam_command():
 @pytest.mark.parametrize("command,tool_id", [
     ("/exam", "exam_generation"),
     ("/notes", "note_making"),
-    ("/summarize", "summarization"),
     ("/flashcards", "flashcards"),
     ("/explain", "concept_explanation"),
     ("/quiz", "practice_quiz"),
@@ -51,8 +50,8 @@ def test_command_without_text_leaves_empty_question():
     ("create exam questions on thermodynamics", "exam_generation"),
     ("Generate a mock exam for week 4", "exam_generation"),
     ("make revision notes on the Krebs cycle", "note_making"),
-    ("please summarize chapter 3", "summarization"),
-    ("give me a summary of the lecture", "summarization"),
+    ("please summarize chapter 3", "ask"),
+    ("give me a summary of the lecture", "ask"),
     ("flashcards for week 3", "flashcards"),
     ("quiz me on cell biology", "practice_quiz"),
     ("I need a study guide for the midterm", "study_guide"),
@@ -111,3 +110,12 @@ def test_every_tool_has_a_prompt_file():
     for tool in TOOLS.values():
         assert (PROMPT_DIR / "tools" / tool.prompt_file).is_file(), tool.id
     assert get_tool("ask").id == "ask"
+
+
+def test_summarize_command_was_removed():
+    assert "summarization" not in TOOLS
+    assert all(item["command"] != "/summarize" for item in get_tool_menu())
+    result = route_message("/summarize cell division")
+    assert result.tool.id == "ask" and result.explicit_command is False
+    with pytest.raises(ValueError):
+        get_tool("summarization")

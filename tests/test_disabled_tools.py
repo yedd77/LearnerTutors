@@ -29,7 +29,7 @@ def test_leading_slash_command_of_a_disabled_tool_is_blocked_not_stripped():
 @pytest.mark.parametrize("text, expected", [
     ("create mock exam questions on enzymes", "ask"),
     ("make revision notes and exam questions", "note_making"),
-    ("generate mcqs and summarise chapter 2", "summarization"),
+    ("generate mcqs and summarise chapter 2", "ask"),
 ])
 def test_pattern_match_to_a_disabled_tool_falls_through(text, expected):
     assert route_message(text).tool.id == "exam_generation"          # today's behaviour
@@ -89,3 +89,11 @@ def test_omitted_or_empty_disabled_tools_change_nothing(client, auth, stub_gener
     index_text("d1", "Enzymes are biological catalysts that speed up reactions.")
     for extra in ({}, {"disabled_tools": []}):
         assert chat(client, auth, "/exam enzymes", **extra).json()["answer"] != TURNED_OFF
+
+
+def test_removed_summarization_tool_in_disabled_tools_is_ignored(client, auth, stub_generation):
+    # Moodle may still send the old /summarize tool id; it must not fail the request.
+    index_text("d1", "Enzymes are biological catalysts that speed up reactions.")
+    response = chat(client, auth, "What are enzymes?", disabled_tools=["summarization", "exam_generation"])
+    assert response.status_code == 200
+    assert stub_generation.calls[-1]["route"].tool.id == "ask"

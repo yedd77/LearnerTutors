@@ -42,12 +42,17 @@ class ChatRequest(BaseModel):
     @field_validator("disabled_tools")
     @classmethod
     def known_disableable_tools(cls, value: list[str]) -> list[str]:
-        """Only known tool ids (max 80 chars each); "ask" is the fallback and cannot be disabled."""
-        from app.prompt_registry import TOOLS
+        """Only known tool ids (max 80 chars each); "ask" is the fallback and cannot be disabled.
+
+        Ids of removed tools (REMOVED_TOOL_IDS) are dropped silently.
+        """
+        from app.prompt_registry import REMOVED_TOOL_IDS, TOOLS
 
         cleaned = []
         for item in value:
             tool_id = item.strip()
+            if tool_id in REMOVED_TOOL_IDS:
+                continue
             if len(tool_id) > 80 or tool_id not in TOOLS:
                 raise ValueError(f"Unsupported tool_id in disabled_tools: {tool_id[:80]}")
             if tool_id == "ask":

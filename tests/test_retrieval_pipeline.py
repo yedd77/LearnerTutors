@@ -284,18 +284,18 @@ def test_notes_sufficiency_counts_merged_chunks(configure):
 
 
 # --------------------------------------------------------------------------- document-level
-def test_summary_reads_the_dominant_section_in_order(client, auth, stub_generation):
+def test_study_guide_reads_the_dominant_section_in_order(client, auth, stub_generation):
     index_chunks("book", ["Ch1 opening.", "Ch1 middle.", "Ch1 end.", "Ch2 text."],
                  headings=["Chapter 1", "Chapter 1", "Chapter 1", "Chapter 2"], filename="book.pdf")
     index_chunks("other", ["Unrelated other document."])
-    ask(client, auth, "/summarize Ch1 opening middle end")
+    ask(client, auth, "/studyguide Ch1 opening middle end")
     context = stub_generation.calls[0]["context"]
     assert context.index("Ch1 opening") < context.index("Ch1 middle") < context.index("Ch1 end")
     assert "Ch2 text" not in context and "Unrelated" not in context
     assert "section: Chapter 1" in context
 
 
-def test_summary_falls_back_when_hits_are_spread_out():
+def test_document_scope_falls_back_when_hits_are_spread_out():
     matches = [{"metadata": {"document_id": d, "chunk_index": 0}} for d in ("a", "b", "c")]
     assert retrieval.document_scope(matches) is None
 
