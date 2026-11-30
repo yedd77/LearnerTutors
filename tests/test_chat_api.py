@@ -50,9 +50,9 @@ def test_question_is_embedded_as_a_query(client, auth, stub_generation, bio, fak
 
 
 def test_slash_command_is_removed_from_the_retrieval_query(client, auth, stub_generation, bio, fake_embeddings):
-    ask(client, auth, "/exam   photosynthesis questions")
+    ask(client, auth, "/explain   photosynthesis questions")
     assert fake_embeddings[-1]["texts"] == ["photosynthesis questions"]
-    assert stub_generation.calls[0]["route"].tool.id == "exam_generation"
+    assert stub_generation.calls[0]["route"].tool.id == "concept_explanation"
 
 
 def test_missing_page_is_reported_as_not_available(client, auth, stub_generation):
@@ -88,7 +88,11 @@ def test_tool_specific_top_k(client, auth, stub_generation):
                       [{"page": 1, "text": f"photosynthesis item {i}", "chunk_index": i * 3}
                        for i in range(12)])
     assert ask(client, auth).json()["retrieved_chunks"] == 5  # default TOP_K
-    assert ask(client, auth, "/exam photosynthesis").json()["retrieved_chunks"] == 10  # exam tool top_k
+    # /exam now always writes a PDF paper (no plain answer), so check its top_k at the graph level.
+    from app.config import get_settings
+    from app.prompt_router import route_message
+    from app.rag_graph.nodes import final_top_k
+    assert final_top_k({"route": route_message("/exam photosynthesis")}, get_settings()) == 10
 
 
 def test_full_flow_through_the_documents_api(client, auth, stub_generation):

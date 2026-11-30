@@ -1,3 +1,4 @@
+<!-- Not used for /exam any more: it now uses graph/exam_paper.md (past papers) or graph/exam_paper_material.md through the exam_paper graph node. Kept because the tool registry still names this file. -->
 # Task: Generate original examination questions
 Generate original questions grounded in the supplied course material.
 

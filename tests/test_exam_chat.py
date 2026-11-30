@@ -1,4 +1,4 @@
-"""/exam through the chat endpoint: past-paper format, PDF download, isolation and fallbacks."""
+"""/exam through the chat endpoint: past-paper or notes-based structure, PDF download, isolation and fallbacks."""
 import asyncio
 
 import pymupdf
@@ -115,24 +115,102 @@ def test_downloaded_paper_belongs_to_the_requesting_student_only(client, auth, e
     assert client.get(f"{url}?course_id=2&user_id=10", headers=auth).status_code == 404
 
 
-def test_without_past_papers_exam_stays_a_chat_answer(client, auth, exam_llm, stub_generation):
+def material_draft(**overrides) -> ep.ExamDraft:
+    """A paper the model designed from the notes (no past papers)."""
+    data = {"title": "Practice Exam: Photosynthesis", "coverage": "sufficient", "sections": [
+        {"title": "Section A: Light reactions", "instructions": "Answer ALL questions.",
+         "question_type": "mcq",
+         "questions": [{"text": f"Which statement about fact {i} is correct?", "marks": 1,
+                        "options": [f"Choice {i}-{k}" for k in range(4)], "answer_index": 2,
+                        "source": "S1"} for i in range(3)]},
+        {"title": "Section B: Glucose production", "question_type": "structured",
+         "questions": [{"text": "A plant is kept in bright light.", "answer": "Points ...",
+                        "subparts": [{"text": "Describe what happens.", "marks": 4},
+                                     {"text": "Explain why.", "marks": 6}], "source": "S2"}]},
+    ]}
+    data.update(overrides)
+    return ep.ExamDraft.model_validate(data)
+
+
+def test_without_past_papers_exam_still_returns_a_pdf_structured_from_the_notes(
+        client, auth, exam_llm, stub_generation):
     material()
+    exam_llm.drafts = [material_draft()]
     body = chat(client, auth)
-    assert "download" not in body and exam_llm.calls == []
-    assert body["answer"]
+    assert body["download"]["content_type"] == "application/pdf"
+    assert "topics in your course notes" in body["answer"] and "no answer key" in body["answer"]
+    assert body["sources"] and stub_generation.calls == []
+    prompt = exam_llm.calls[0]["messages"][1]["content"]
+    assert "Topic outline" in prompt and "Week0.pdf" in prompt and "[S1" in prompt
+    assert "Required structure" not in prompt
+    assert len(exam_llm.calls) == 1
+
+    response = client.get(f"/api/v1/generated-files/{body['download']['file_id']}"
+                          "?course_id=1&user_id=10", headers=auth)
+    text = " ".join(page.get_text() for page in pymupdf.open(stream=response.content,
+                                                             filetype="pdf"))
+    assert "Section A: Light reactions" in text and "Section B: Glucose production" in text
+    assert "Total marks: 13" in text and "Time allowed" not in text
+    assert "topics of your course notes" in text and "Points ..." not in text
+
+
+def test_notes_structure_without_marks_is_retried(exam_llm):
+    material()
+    unmarked = material_draft()
+    unmarked.sections[0].questions[0].marks = None
+    exam_llm.drafts = [unmarked, material_draft()]
+    result = run_graph()
+    assert result["outcome"] == "exam_paper" and len(exam_llm.calls) == 2
+    assert "give every question its marks" in exam_llm.calls[1]["messages"][-1]["content"]
+    assert result["exam_paper"].structure == "course_material"
+
+
+def test_two_invalid_notes_structured_papers_end_politely(client, auth, exam_llm):
+    material()
+    exam_llm.drafts = [material_draft(sections=[])]
+    body = chat(client, auth)
+    assert "download" not in body and body["answer"] == ep.failed_message(past_papers=False)
+    assert "lecturer" not in body["answer"] and len(exam_llm.calls) == 2
+
+
+def test_thin_material_without_past_papers_is_reported(client, auth, exam_llm):
+    material(n=1)
+    body = chat(client, auth)
+    assert "isn't enough course material" in body["answer"] and "lecturer" not in body["answer"]
+    assert exam_llm.calls == [] and "download" not in body
 
 
 def test_other_courses_past_papers_are_never_used(client, auth, exam_llm, stub_generation):
     material(course_id=1)
     eb.save_blueprint(2, "paper-2", "other.pdf", "h", PLAN)
-    body = chat(client, auth)
-    assert "download" not in body and exam_llm.calls == []
+    exam_llm.drafts = [material_draft()]
+    result = run_graph()
+    assert result["exam_paper"].structure == "course_material"
+    prompt = exam_llm.calls[0]["messages"][1]["content"]
+    assert "Required structure" not in prompt and "Section A: 3 multiple-choice" not in prompt
 
 
 def test_disabled_past_paper_is_ignored(client, auth, exam_llm, stub_generation):
     material()
     eb.save_blueprint(1, "paper-1", "past.pdf", "h", PLAN, enabled=False)
-    assert "download" not in chat(client, auth)
+    exam_llm.drafts = [material_draft()]
+    assert run_graph()["exam_paper"].structure == "course_material"
+
+
+def test_notes_outline_follows_document_order_and_markers():
+    matches = [
+        {"metadata": {"filename": "w1.pdf", "heading": "Osmosis", "page": 5, "chunk_index": 9}},
+        {"metadata": {"filename": "w1.pdf", "heading": "Cell membrane", "page": 2, "chunk_index": 3}},
+        {"metadata": {"filename": "w2.pdf", "page": 1, "chunk_index": 0}},
+        {"metadata": {"filename": "w1.pdf", "heading": "Osmosis", "page": 6, "chunk_index": 11}},
+    ]
+    assert ep.material_outline(matches).splitlines() == [
+        "- w1.pdf",
+        "  - Cell membrane, page 2 [S2]",
+        "  - Osmosis, page 5 [S1, S4]",
+        "- w2.pdf",
+        "  - Untitled part (page 1) [S3]",
+    ]
 
 
 def test_invalid_paper_is_retried_once_with_the_reason(exam_llm):

@@ -230,8 +230,8 @@ async def ask(request: ChatRequest, http_request: Request):
     reply to an action arrives as ``pending_action_token`` + ``pending_decision``.
     ``/flashcards`` returns a 3-15 card ``flashcards`` deck, or a plain-text reply
     when the material is too thin (no pending action, no illustration).
-    ``/exam`` in a course with past-paper blueprints returns a practice paper PDF
-    as ``download`` (no answer key); without blueprints it is a normal answer.
+    ``/exam`` returns a practice paper PDF as ``download`` (no answer key), in the
+    course's past-paper format or, without past papers, structured from the notes.
     ``disabled_tools`` (e.g. ``["exam_generation"]``) are never run: an explicit
     tool_id or slash command of one gets a plain "turned off" answer, and a
     wording match falls through to the next route.

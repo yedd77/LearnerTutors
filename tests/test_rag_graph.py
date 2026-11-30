@@ -111,9 +111,9 @@ def test_clear_course_question_makes_no_extra_llm_calls(client, auth, stub_gener
 
 def test_explicit_command_skips_classification(client, auth, stub_generation, aux):
     index_text("bio", BIO)
-    ask(client, auth, "/exam photosynthesis")
+    ask(client, auth, "/studyguide photosynthesis")
     assert aux.structured_calls == []
-    assert stub_generation.calls[0]["route"].tool.id == "exam_generation"
+    assert stub_generation.calls[0]["route"].tool.id == "study_guide"
 
 
 def test_ambiguous_message_uses_llm_classifier(client, auth, stub_generation, aux, searches):

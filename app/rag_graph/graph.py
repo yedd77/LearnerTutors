@@ -25,11 +25,11 @@ produces a validated FlashcardDeck of 3 to the requested number of cards (one re
 invalid deck, else flashcards_failed); too little material is reported (insufficient), with
 no pending action.
 
-/exam (exam_generation) in a course with enabled past-paper blueprints: grade ─relevant─► refine
-─► exam_paper ─► finalize. refine merges the course's blueprints (exam_plan); exam_paper writes
-a new paper in that structure (one retry on an invalid paper, else exam_failed) and the endpoint
-renders the PDF; too little material is reported (insufficient). Without blueprints /exam takes
-the normal generate path.
+/exam (exam_generation): grade ─relevant─► refine ─► exam_paper ─► finalize. refine merges the
+course's enabled past-paper blueprints (exam_plan, None without any); exam_paper writes a new
+paper in that structure or, without blueprints, in a structure designed from the retrieved notes'
+topics (one retry on an invalid paper, else exam_failed), and the endpoint renders the PDF; too
+little material is reported (insufficient).
 """
 import functools
 import logging
