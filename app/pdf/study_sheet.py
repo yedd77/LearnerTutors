@@ -48,7 +48,8 @@ def _rows(key: str, sheet: StudySheet, theme: Theme, styles: ui.Styles) -> list:
     muted = theme.muted
 
     def t(value: str) -> str:
-        return ui.rich(value, styles.fonts)
+        # Plain-text maths (x^2, x_i) becomes real super- and subscripts.
+        return ui.rich_math(value, styles.fonts)
 
     if key == "overview":
         return [Paragraph(t(sheet.overview), styles.lead)] if sheet.overview else []
