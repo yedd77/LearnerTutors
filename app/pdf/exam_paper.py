@@ -88,6 +88,19 @@ def _t(value: str, styles: _Styles) -> str:
     return ui.rich(value, styles.base.fonts)
 
 
+def _m(value: str, styles: _Styles) -> str:
+    """Question text: like ``_t``, plus plain-text maths (x^2, x_i) as super- and subscripts."""
+    return ui.rich_math(value, styles.base.fonts)
+
+
+def _with_room(markup: str, style: ParagraphStyle) -> ParagraphStyle:
+    """Extra leading for a paragraph with super/subscripts, so they do not touch the next line
+    (the same 1.55 as the study sheet's formula rows)."""
+    if not ui.has_scripts(markup):
+        return style
+    return ParagraphStyle(f"{style.name}-math", parent=style, leading=style.fontSize * 1.55)
+
+
 def _details(paper: ExamPaper, styles: _Styles) -> list:
     """Time allowed, total marks and question count, then the general instructions."""
     facts = []
@@ -154,14 +167,16 @@ def _question(number: int, question: ExamQuestion, section: ExamSection, styles:
               width: float) -> Table:
     """One question as a 3-column table: number, text (options/sub-parts), marks."""
     show_question_marks = not question.subparts
-    rows = [[Paragraph(f"{number}.", styles.number), Paragraph(_t(question.text, styles), styles.body),
+    text = _m(question.text, styles)
+    rows = [[Paragraph(f"{number}.", styles.number), Paragraph(text, _with_room(text, styles.body)),
              Paragraph(_marks(question.marks) if show_question_marks else "", styles.marks)]]
     for index, option in enumerate(question.options):
-        rows.append(["", Paragraph(f"{chr(ord('A') + index)}.&nbsp;&nbsp;&nbsp;{_t(option, styles)}",
-                                   styles.option), ""])
+        text = f"{chr(ord('A') + index)}.&nbsp;&nbsp;&nbsp;{_m(option, styles)}"
+        rows.append(["", Paragraph(text, _with_room(text, styles.option)), ""])
     for index, part in enumerate(question.subparts):
         label = _subpart_label(section.subpart_style, index)
-        rows.append(["", Paragraph(f"{label}&nbsp;&nbsp;{_t(part.text, styles)}", styles.subpart),
+        text = f"{label}&nbsp;&nbsp;{_m(part.text, styles)}"
+        rows.append(["", Paragraph(text, _with_room(text, styles.subpart)),
                      Paragraph(_marks(part.marks), styles.marks)])
     table = Table(rows, colWidths=[NUMBER_W, width - NUMBER_W - MARKS_W, MARKS_W],
                   splitByRow=1)

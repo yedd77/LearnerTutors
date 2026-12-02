@@ -19,6 +19,7 @@ from app.config import Settings, get_settings
 from app.prompt_builder import CORE_DIR, _fill, _read_prompt
 from app.prompt_registry import PROMPT_DIR
 from app.services import llm_provider
+from app.services import math_text
 
 QUIZ_TOOL_ID = "practice_quiz"
 EXPAND_ACTION = "expand_quiz_scope"
@@ -60,14 +61,21 @@ class QuizQuestion(BaseModel):
     @field_validator("question", "explanation", mode="before")
     @classmethod
     def _tidy_text(cls, value):
-        """Collapse whitespace."""
-        return _tidy(value)
+        """Repair LaTeX backslashes lost in JSON decoding, then collapse whitespace."""
+        return _tidy(math_text.repair_escapes(value))
+
+    @field_validator("question", "explanation")
+    @classmethod
+    def _paired_math(cls, value: str) -> str:
+        """Inline LaTeX delimiters must pair up, so MathJax never gets half a formula."""
+        return math_text.check_text(value)
 
     @field_validator("options", mode="before")
     @classmethod
     def _tidy_options(cls, value):
-        """Collapse whitespace in every option."""
-        return [_tidy(item) for item in value] if isinstance(value, list) else value
+        """Repair lost LaTeX backslashes and collapse whitespace in every option."""
+        return ([_tidy(math_text.repair_escapes(item)) for item in value]
+                if isinstance(value, list) else value)
 
     @field_validator("options")
     @classmethod
@@ -77,8 +85,11 @@ class QuizQuestion(BaseModel):
             raise ValueError(f"Each question needs exactly {OPTION_COUNT} options.")
         if any(not 1 <= len(option) <= 300 for option in options):
             raise ValueError("Each option must be 1-300 characters.")
-        if len({option.casefold() for option in options}) != OPTION_COUNT:
+        # Spacing inside formulas is ignored: such options look identical to a student.
+        if len({math_text.comparison_key(option) for option in options}) != OPTION_COUNT:
             raise ValueError("The options of a question must all be different.")
+        for option in options:
+            math_text.check_text(option)
         if any(_CATCH_ALL.match(option) for option in options):
             raise ValueError('Options such as "All of the above" are not allowed.')
         return options
@@ -101,7 +112,7 @@ class PracticeQuiz(BaseModel):
         """Exactly 10 questions and no duplicates."""
         if len(questions) != QUESTION_COUNT:
             raise ValueError(f"The quiz needs exactly {QUESTION_COUNT} questions.")
-        if len({q.question.casefold() for q in questions}) != QUESTION_COUNT:
+        if len({math_text.comparison_key(q.question) for q in questions}) != QUESTION_COUNT:
             raise ValueError("The quiz contains duplicate questions.")
         return questions
 

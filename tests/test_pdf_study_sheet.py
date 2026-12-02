@@ -109,3 +109,12 @@ def test_sources_line(count, expected):
     sources = [SourceItem(document_id=str(i), filename=f"f{i}.pdf", page=None, chunk_id=str(i),
                           excerpt="", markers=[]) for i in range(count)]
     assert expected in sources_text(sources)
+
+
+def test_caret_formulas_print_as_scripts_and_snake_case_sources_stay():
+    maths = sheet(formulas=[{"expression": "a^2 + b^2 = c^2", "meaning": "mean of x_i over n"}])
+    sources = [SourceItem(document_id="d1", filename="week_03_notes.pdf", page=1, chunk_id="c1",
+                          excerpt="", markers=["S1"])]
+    text = all_text(pdf_doc(render_study_sheet(maths, sources)))
+    assert "^" not in text and "x_i" not in text
+    assert "week_03_notes.pdf" in text

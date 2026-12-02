@@ -42,6 +42,105 @@ def rich(value: str, fonts: FontSet) -> str:
     return "".join(out).replace("</sub><sub>", "").replace("</super><super>", "")
 
 
+# Plain-text maths in model output (study sheets, exam papers): ``x^2``,
+# ``x^(n-1)``, ``x^{n-1}``, ``e^(x^2)``, ``x_i``, ``x_(i+1)``. Same superscript rule
+# as the Moodle plugin: after ``^`` an optional minus sign, then letters and digits.
+_BRACKETS = {"(": ")", "{": "}"}
+_MINUS = ("-", "−")
+# A subscript needs a short base (``x_i``, ``CO_2``) and a short part, so
+# snake_case words and file names (``file_name``, ``week_03.pdf``) stay as typed.
+_SUB_BASE_MAX = 3
+_SUB_PART_MAX = 2
+
+
+def _group_end(value: str, start: int) -> int | None:
+    """Index of the bracket closing the one at ``start``, or None if it never closes."""
+    opener, closer, depth = value[start], _BRACKETS[value[start]], 0
+    for i in range(start, len(value)):
+        if value[i] == opener:
+            depth += 1
+        elif value[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _run(value: str, start: int) -> int:
+    """End of the run of letters and digits starting at ``start``."""
+    end = start
+    while end < len(value) and value[end].isalnum():
+        end += 1
+    return end
+
+
+def _base_length(value: str, end: int) -> int:
+    """Length of the run of letters and digits ending just before ``end``."""
+    start = end
+    while start > 0 and value[start - 1].isalnum():
+        start -= 1
+    return end - start
+
+
+def _script(value: str, i: int) -> tuple[str, str, int] | None:
+    """The super/subscript starting at ``value[i]`` ('^' or '_'), or None to keep it literal.
+
+    Returns (tag, inner text, index after the script).
+    """
+    mark, prev = value[i], value[i - 1] if i else ""
+    nxt = i + 1
+    if mark == "^":
+        if not prev or prev.isspace():
+            return None
+        if nxt < len(value) and value[nxt] in _BRACKETS:
+            end = _group_end(value, nxt)
+            return ("super", value[nxt + 1:end], end + 1) if end and end > nxt + 1 else None
+        sign = 1 if nxt < len(value) and value[nxt] in _MINUS else 0
+        end = _run(value, nxt + sign)
+        return ("super", value[nxt:end], end) if end > nxt + sign else None
+    # "_": only after a short base of letters/digits (or a closing bracket).
+    if not prev or not (prev.isalnum() or prev in ")}"):
+        return None
+    if prev.isalnum() and _base_length(value, i) > _SUB_BASE_MAX:
+        return None
+    if nxt < len(value) and value[nxt] in _BRACKETS:
+        end = _group_end(value, nxt)
+        return ("sub", value[nxt + 1:end], end + 1) if end and end > nxt + 1 else None
+    end = _run(value, nxt)
+    if not 1 <= end - nxt <= _SUB_PART_MAX or (end < len(value) and value[end] == "_"):
+        return None
+    return ("sub", value[nxt:end], end)
+
+
+def rich_math(value: str, fonts: FontSet) -> str:
+    """``rich`` plus caret/underscore maths as real super- and subscripts.
+
+    The text is split into plain runs and scripts first; every plain run goes
+    through ``rich`` (escaped), and only this function adds ``<super>``/``<sub>``,
+    so model output can never inject ReportLab markup. Scripts may nest
+    (``e^(x^2)``).
+    """
+    value = str(value)
+    out, plain, i = [], [], 0
+    while i < len(value):
+        script = _script(value, i) if value[i] in "^_" else None
+        if script is None:
+            plain.append(value[i])
+            i += 1
+            continue
+        tag, inner, i = script
+        out.append(rich("".join(plain), fonts))
+        plain = []
+        out.append(f"<{tag}>{rich_math(inner, fonts)}</{tag}>")
+    out.append(rich("".join(plain), fonts))
+    return "".join(out)
+
+
+def has_scripts(markup: str) -> bool:
+    """True when Paragraph markup contains super- or subscripts (they need extra leading)."""
+    return "<super>" in markup or "<sub>" in markup
+
+
 @dataclass(frozen=True)
 class Styles:
     """Paragraph styles for one theme at one scale."""

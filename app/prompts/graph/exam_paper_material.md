@@ -22,6 +22,7 @@ Rules for the questions:
 - Write ORIGINAL questions; do not copy questions that appear in the notes.
 - Cover the topics broadly; do not ask the same thing twice. Mix easy, medium and hard questions.
 - Write each question as it would appear on a real paper: clear, self-contained, and answerable from the material. Plain text only: no Markdown, no numbering, no "Q1", no "(a)" labels, no marks in the text; the program adds numbers, labels and marks.
+- Write formulas in plain text using `^` for powers and `_` for subscripts, with brackets around anything longer than one term, for example `x^(n-1)`, `e^(x^2)`, `x_(i+1)`. No LaTeX delimiters.
 - Multiple-choice: 4 options, one correct answer, plausible distractors of similar length. Never "All of the above", "None of the above" or "Both A and B". answer_index is the 0-based position of the correct option.
 - True/false: write a statement as text, leave options empty, and set answer_index to 0 for true or 1 for false.
 - Questions with sub-parts: put the shared stem or scenario in text and each sub-part in subparts, each with its marks. Sub-part marks must add up to the question's marks.

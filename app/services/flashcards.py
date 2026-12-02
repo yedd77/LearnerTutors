@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.prompt_builder import CORE_DIR, _fill, _read_prompt
 from app.prompt_registry import PROMPT_DIR
 from app.services import llm_provider
+from app.services import math_text
 # describe_problem is shared with /quiz: the same content-free summary for retries and logs.
 from app.services.practice_quiz import (_clean, _passage_sources, _source_for, _tidy, _topic,
                                         describe_problem)
@@ -45,13 +46,19 @@ class Flashcard(BaseModel):
     @field_validator("front", "back", mode="before")
     @classmethod
     def _tidy_text(cls, value):
-        """Collapse whitespace."""
-        return _tidy(value)
+        """Repair LaTeX backslashes lost in JSON decoding, then collapse whitespace."""
+        return _tidy(math_text.repair_escapes(value))
+
+    @field_validator("front", "back")
+    @classmethod
+    def _paired_math(cls, value: str) -> str:
+        """Inline LaTeX delimiters must pair up, so MathJax never gets half a formula."""
+        return math_text.check_text(value)
 
     @model_validator(mode="after")
     def _back_is_an_answer(self) -> "Flashcard":
         """The back must not just repeat the front."""
-        if self.back.casefold() == self.front.casefold():
+        if math_text.comparison_key(self.back) == math_text.comparison_key(self.front):
             raise ValueError("A card's back must answer its front, not repeat it.")
         return self
 
@@ -80,7 +87,7 @@ class FlashcardDeck(BaseModel):
             limit = min(MAX_CARDS, int(info.context["max_cards"]))
         if not MIN_CARDS <= len(cards) <= limit:
             raise ValueError(f"The deck needs between {MIN_CARDS} and {limit} cards.")
-        if len({card.front.casefold() for card in cards}) != len(cards):
+        if len({math_text.comparison_key(card.front) for card in cards}) != len(cards):
             raise ValueError("The deck contains duplicate card fronts.")
         return cards
 

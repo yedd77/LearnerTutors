@@ -9,7 +9,8 @@ Rules:
 - front: a short, specific question or prompt the student answers from memory (aim for at most 20 words). It must make sense on its own, without the other cards. Do not reveal the answer in the front.
 - back: the answer, accurate and self-contained, in 1-3 plain sentences (aim for at most 60 words). Start with the direct answer, then add the key detail that makes it memorable. Do not repeat the front.
 - No duplicate or near-duplicate cards. Vary the type of card across the deck.
-- Plain text only in front and back: no Markdown, no bullet characters, no numbering, no "Q:"/"A:" prefixes, no LaTeX delimiters.
+- Plain text only in front and back: no Markdown, no bullet characters, no numbering, no "Q:"/"A:" prefixes.
+- Write every mathematical expression, symbol or formula as inline LaTeX inside `\(` and `\)`, for example `\(\frac{d}{dx}x^n = nx^{n-1}\)` or `\(\int 2x\,dx = x^2 + C\)`. Ordinary words and numbers stay outside the delimiters. Never use `$` as a delimiter (it may be a currency) and do not use display maths `\[ \]`. In the JSON, escape every backslash (`"\\(x^2\\)"`). LaTeX counts towards the length: keep front under 300 characters and back under 800.
 - source: the marker of the passage the card comes from, exactly as shown in the material (for example "S3"). Use only markers that appear below. Do not put markers inside the front or back text.
 - title: a short topic title for the deck (max 8 words), in the language of the material.
 
