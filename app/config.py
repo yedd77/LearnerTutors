@@ -4,7 +4,7 @@ Two sources are combined:
 
 * ``.env`` / environment variables (``Settings``): secrets, provider URLs and
   timeouts, the default embedding provider/model, storage paths and limits.
-* ``storage/runtime_config.json``: the chat/image/embedding provider, model and
+* ``storage/runtime_config.json``: the chat/image/vision/embedding provider, model and
   Fernet-encrypted API keys that Moodle pushes via ``POST /admin/config``. A
   Moodle embedding selection overrides ``EMBEDDING_PROVIDER``/``EMBEDDING_MODEL``;
   without one, the ``.env`` embedding settings apply.
@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="", validation_alias="MOODLE_RUNTIME_LLM_MODEL")
     image_model: str = Field(default="", validation_alias="MOODLE_RUNTIME_IMAGE_MODEL")
     image_provider: str = Field(default="openai", validation_alias="MOODLE_RUNTIME_IMAGE_PROVIDER")
+    # Vision model that describes images in course documents at indexing time, so
+    # figures become searchable. "" = off (images keep caption-only text). It uses
+    # the chat API key of its provider; there is no fallback to the chat model.
+    vision_provider: str = Field(default="", validation_alias="MOODLE_RUNTIME_VISION_PROVIDER")
+    vision_model: str = Field(default="", validation_alias="MOODLE_RUNTIME_VISION_MODEL")
     reuse_chat_api_key: bool = Field(default=False, validation_alias="MOODLE_RUNTIME_REUSE_CHAT_API_KEY")
     # Embeddings use the chat key for their provider instead of a separate embedding key.
     embedding_reuse_chat_api_key: bool = Field(
@@ -61,6 +66,10 @@ class Settings(BaseSettings):
     # that provider (Moodle, then .env), as before.
     embedding_openai_api_key: str = ""
     embedding_gemini_api_key: str = ""
+    # Moodle-managed vision keys (llm_provider.vision_api_key); when blank, vision uses
+    # the chat key for that provider (Moodle, then .env), as before.
+    vision_openai_api_key: str = ""
+    vision_gemini_api_key: str = ""
 
     # Environment credentials remain as fallback for existing deployments.
     openai_api_key: str = ""
@@ -116,6 +125,32 @@ class Settings(BaseSettings):
     # classify/rewrite LLM calls, after which the graph falls back to defaults.
     rag_max_retrieval_attempts: int = 2
     rag_aux_timeout_seconds: float = 20
+    # Document figures (see figure_relevance): candidates come from the image
+    # index (search over vision descriptions, captions, visible and nearby text)
+    # and from the retrieved passages' own page/section. Each candidate is judged
+    # separately (one LLM or vision call per figure, rag_figure_concurrency at a
+    # time); only direct illustrations or supporting evidence with at least
+    # rag_figure_min_confidence are offered to the model. Off = no figures at all
+    # (figures are never offered unjudged). A failed check rejects that figure.
+    rag_figure_check: bool = True
+    rag_figure_candidates: int = 6
+    rag_figure_min_confidence: float = 0.7
+    rag_figure_concurrency: int = 3
+    # Image-index hits farther than this cosine distance are not candidates
+    # (0 = the text relevance threshold applies; unset/negative = no limit).
+    rag_figure_max_distance: float = 0.0
+    # Cascade: a text judge verdict is final when it is a clear match (confidence
+    # at least rag_figure_clear_confidence) or a clear mismatch (unrelated or
+    # contextual at rag_figure_min_confidence or more); anything else goes to the
+    # vision judge when a vision model is configured (otherwise it is rejected
+    # unless it already meets rag_figure_min_confidence).
+    rag_figure_clear_confidence: float = 0.85
+    # Local pre-filter: an image-index hit farther than this many times the
+    # distance threshold, with no keyword or word overlap, is dropped (0 = off).
+    rag_figure_prefilter_distance_factor: float = 1.3
+    # Verdict cache, scoped to course + student + chat session (needs session_id in
+    # the chat request; without one nothing is cached). Hours, capped at 12.
+    rag_figure_cache_hours: float = 12.0
     # /notes study sheets. A sheet is generated only when at least this many
     # relevant chunks and characters were retrieved; otherwise the student is
     # asked before the search is widened to notes_expanded_top_k chunks (capped
@@ -158,6 +193,60 @@ class Settings(BaseSettings):
     pdf_ocr_max_pages: int = 50
     # Background indexing (POST /documents/index-jobs): worker threads, how many
     # jobs may wait (more is 429), and how long finished job records are kept.
+    # Image understanding at indexing time (see image_descriptions): at most this
+    # many new vision analyses per document (the rest stay "pending" and are
+    # analysed by the next refresh/reindex), how many vision requests run at
+    # once, and retries for temporary provider failures (429/5xx/timeouts).
+    vision_max_images_per_document: int = 200
+    vision_concurrency: int = 2
+    vision_retries: int = 2
+    # Process-wide cap on vision requests in flight (all indexing jobs together), so
+    # several documents indexed at once never exceed what the provider allows.
+    vision_global_concurrency: int = 4
+    # Image sent to the vision model (the stored PNG is never changed): photographs
+    # are scaled to vision_photo_max_side and sent as JPEG; diagrams, charts and
+    # text-heavy images keep up to vision_diagram_max_side as PNG so small labels
+    # stay readable. Flat margins and transparency are removed.
+    vision_photo_max_side: int = 1024
+    vision_diagram_max_side: int = 1600
+    vision_jpeg_quality: int = 85
+    # Progressive context for image understanding (image_descriptions.analyse_with_context):
+    # an image is first analysed with the text right around it on its page/slide
+    # (level 1, up to vision_context_chars_1 characters each side, whole sentences),
+    # then, while the model reports it cannot understand the figure, with wider text
+    # (levels 2 and 3), at most vision_context_levels attempts; a level that adds no
+    # new text is skipped (no identical request twice). A figure is retained only when
+    # the analysis is confident (vision_min_confidence) and understood; otherwise it
+    # is discarded (an original caption keeps it; see decide_retention).
+    vision_context_levels: int = 3
+    vision_context_chars_1: int = 300
+    vision_context_chars_2: int = 700
+    vision_context_chars_3: int = 1500
+    vision_min_confidence: float = 0.7
+    # PDF figure recovery (see figure_recovery): a page is rendered and sent to
+    # the vision model only with evidence that a meaningful figure was missed: a
+    # figure-like cluster of drawings (at least vision_recovery_min_drawings paths
+    # and vision_recovery_min_region_share of the page) not covered by an
+    # extracted picture, a "Figure N" caption without a picture, or a picture on
+    # the page that could not be read. At most vision_recovery_max_pages pages.
+    vision_page_recovery: bool = True
+    vision_recovery_max_pages: int = 30
+    vision_recovery_min_drawings: int = 8
+    vision_recovery_min_region_share: float = 0.04
+    # Size filtering of extracted images, applied before any vision call (see
+    # document_images.screen_image). Both sides below image_skip_both_below: skipped.
+    # A side below image_min_side: skipped when it looks like an icon (extreme
+    # aspect ratio above image_max_aspect, or little detail: edge share below
+    # image_icon_edge_share). Smallest side below image_small_side: skipped when
+    # nearly detail-free (edge share below image_low_info_edge_share). An image
+    # with caption/alt-text evidence is never skipped for size alone, only
+    # for being unreadable or a flat colour.
+    image_skip_both_below: int = 64
+    image_min_side: int = 100
+    image_small_side: int = 200
+    image_max_aspect: float = 8.0
+    image_icon_edge_share: float = 0.10
+    image_low_info_edge_share: float = 0.015
     indexing_workers: int = 1
     indexing_queue_limit: int = 20
     index_job_ttl_hours: int = 24
@@ -268,7 +357,7 @@ def decrypt_provider_secret(value: str) -> str:
 
 # Runtime-config fields Moodle may override, and where its encrypted keys go.
 _RUNTIME_FIELDS = {"llm_provider", "llm_model", "image_model", "image_provider", "reuse_chat_api_key",
-                   "embedding_reuse_chat_api_key"}
+                   "embedding_reuse_chat_api_key", "vision_provider", "vision_model"}
 _RUNTIME_KEY_FIELDS = (
     # Moodle-managed chat credentials take precedence over environment values.
     ("provider_api_keys", "openai", "openai_api_key"),
@@ -279,6 +368,9 @@ _RUNTIME_KEY_FIELDS = (
     # Embedding credentials too; without one, embeddings fall back to the chat key.
     ("embedding_provider_api_keys", "openai", "embedding_openai_api_key"),
     ("embedding_provider_api_keys", "gemini", "embedding_gemini_api_key"),
+    # Vision credentials too; without one, vision falls back to the chat key.
+    ("vision_provider_api_keys", "openai", "vision_openai_api_key"),
+    ("vision_provider_api_keys", "gemini", "vision_gemini_api_key"),
 )
 EMBEDDING_PROVIDERS = ("openai", "gemini", "ollama")
 

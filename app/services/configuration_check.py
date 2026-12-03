@@ -45,7 +45,8 @@ def _redact(text: str, settings: Settings) -> str:
     """Remove every configured provider key from ``text`` before it is logged."""
     for secret in (settings.openai_api_key, settings.gemini_api_key,
                    settings.image_openai_api_key, settings.image_gemini_api_key,
-                   settings.embedding_openai_api_key, settings.embedding_gemini_api_key):
+                   settings.embedding_openai_api_key, settings.embedding_gemini_api_key,
+                   settings.vision_openai_api_key, settings.vision_gemini_api_key):
         if secret:
             text = text.replace(secret, "[redacted]")
     return text
@@ -195,18 +196,61 @@ async def check_embedding(settings: Settings, requested: bool) -> CheckResult:
     return _result("pass", f"{provider} {model} returned a {len(vectors[0])}-dimension vector.")
 
 
+def _vision_check_image() -> bytes:
+    """A small PNG (a red square on white) for the vision check."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (128, 128), "white")
+    ImageDraw.Draw(image).rectangle((32, 32, 96, 96), fill="red")
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+async def check_vision(settings: Settings) -> CheckResult:
+    """Vision model: describe one small image and expect a non-empty reply."""
+    provider = (settings.vision_provider or "").lower()
+    model = settings.vision_model.strip()
+    if not provider or not model:
+        return _result("skipped", "No vision model is configured.")
+    label = f"Vision ({_PROVIDER_LABELS.get(provider, provider)})"
+    if provider not in SUPPORTED_PROVIDERS:
+        return _result("fail", f"Unsupported vision provider: {provider}.")
+    if provider in ("openai", "gemini") and not llm_provider.vision_api_key(provider, settings):
+        return _result("fail", f"No {_PROVIDER_LABELS.get(provider, provider)} API key is configured "
+                               "for the vision model.")
+    try:
+        # The thread cannot be cancelled; on timeout it finishes in the background.
+        await asyncio.wait_for(
+            asyncio.to_thread(llm_provider.describe_image, _vision_check_image(),
+                              "Describe this image in five words.", provider, model, settings),
+            LLM_CHECK_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _log_failure("vision", exc, settings)
+        if isinstance(exc, ProviderError) and str(exc).endswith(llm_provider._GENERATION.empty):
+            return _result("fail", f"{label} returned an empty response.")
+        return _result("fail", _failure_message(exc, label))
+    return _result("pass", "Vision model described a test image.")
+
+
 async def run_configuration_checks(settings: Settings, fallback_model: str,
                                    test_embedding: bool = False) -> dict[str, CheckResult]:
     """Run the provider checks concurrently and return a result per check.
 
     An unexpected error in one check becomes that check's ``fail`` result.
     """
-    names = ("llm", "fallback_model", "image_generation", "embedding")
+    names = ("llm", "fallback_model", "image_generation", "embedding", "vision")
     outcomes = await asyncio.gather(
         check_llm(settings),
         check_fallback_model(settings, fallback_model),
         check_image_generation(settings),
         check_embedding(settings, test_embedding),
+        check_vision(settings),
         return_exceptions=True,
     )
     results: dict[str, CheckResult] = {}

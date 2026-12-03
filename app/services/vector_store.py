@@ -19,22 +19,28 @@ import chromadb
 from app.config import get_settings
 from app.services import keyword_index
 from app.services.index_jobs import IndexCancelled
+from app.services import api_usage
 from app.services.embedding_provider import embed_texts
 
 _client = None
 _collection = None
 _collection_identity = None     # embedding identity the open collection belongs to
-_retrieval_metadata_migrated = False 
+_collection_name = None
+_image_collection = None        # image records (see the image index section below)
+_retrieval_metadata_migrated = False
 _lock = threading.Lock()
 logger = logging.getLogger(__name__)
 
 def reset_vector_store_cache() -> None:
     """Reopen Chroma on the next operation after embedding configuration changes."""
     global _client, _collection, _collection_identity, _retrieval_metadata_migrated
+    global _collection_name, _image_collection
     with _lock:
         _client = None
         _collection = None
         _collection_identity = None
+        _collection_name = None
+        _image_collection = None
         _retrieval_metadata_migrated = False
     keyword_index.invalidate_course()
 
@@ -52,12 +58,14 @@ def get_collection():
     identity no longer matches the one it was opened for.
     """
     global _client, _collection, _collection_identity, _retrieval_metadata_migrated
+    global _collection_name, _image_collection
 
     with _lock:
         settings = get_settings()
         if _collection is not None and _collection_identity != settings.embedding_identity:
             logger.info("Chroma collection switch: embedding configuration changed.")
             _collection = None
+            _image_collection = None
             _retrieval_metadata_migrated = False
         if _collection is None:
             initialization_started = time.perf_counter()
@@ -81,6 +89,7 @@ def get_collection():
                 },
             )
             _collection_identity = identity
+            _collection_name = collection_name
             logger.info(
                 "Chroma collection opened name=%s provider=%s model=%s duration_ms=%.2f",
                 collection_name,
@@ -154,6 +163,26 @@ def _document_title(filename: str) -> str:
     return " ".join(re.split(r"[_\-\s]+", Path(filename).stem)).strip()
 
 
+def _vectors(raw) -> list[list[float]]:
+    """Plain float lists from whatever Chroma returned (numpy arrays or lists, maybe None)."""
+    return [] if raw is None else [[float(v) for v in vector] for vector in raw]
+
+
+def _embed_reusing(texts: list[str], known: dict[str, list[float]]) -> list[list[float]]:
+    """One vector per text: reused from ``known`` when the exact text was embedded before,
+    else embedded once per distinct text (identical texts never cost two embeddings).
+
+    ``known`` comes from this document's records in the same collection, so the embedding
+    model and dimension are the ones the vectors were made with. New vectors are added to
+    ``known`` for the batches that follow.
+    """
+    missing = list(dict.fromkeys(text for text in texts if text not in known))
+    if missing:
+        known.update(zip(missing, embed_texts(missing, task_type="RETRIEVAL_DOCUMENT")))
+    api_usage.note("embeddings_reused", len(texts) - len(missing))
+    return [known[text] for text in texts]
+
+
 def _embedding_text(filename: str, heading: str, text: str) -> str:
     """Contextual text that is embedded for a chunk (the stored text stays plain)."""
     lines = [f"Document: {_document_title(filename)}"]
@@ -217,6 +246,15 @@ def index_document(
             else True
         )
 
+    # Embeddings of chunks whose embedded text is unchanged are reused (same collection,
+    # so the same embedding model and dimension); a reindex only pays for what changed.
+    old = collection.get(where=where, include=["documents", "metadatas", "embeddings"])
+    known: dict[str, list[float]] = {}
+    for text, metadata, vector in zip(old.get("documents") or [], old.get("metadatas") or [],
+                                      _vectors(old.get("embeddings"))):
+        known[_embedding_text(str((metadata or {}).get("filename", "")),
+                              str((metadata or {}).get("heading", "")), text or "")] = vector
+
     collection.delete(where=where)
 
     total = 0
@@ -228,9 +266,9 @@ def index_document(
             if should_stop is not None and should_stop():
                 raise IndexCancelled()
             batch = chunks[offset:offset + 100]
-            vectors = embed_texts(
+            vectors = _embed_reusing(
                 [_embedding_text(filename, chunk.get("heading") or "", chunk["text"]) for chunk in batch],
-                task_type="RETRIEVAL_DOCUMENT",
+                known,
             )
 
             ids = []
@@ -307,6 +345,7 @@ def set_document_retrieval(
                 for m in metadatas[start:start + step]
             ],
         )
+    _set_image_retrieval(document_id, course_id, enabled)
     keyword_index.invalidate_course(course_id)
 
     return len(ids)
@@ -399,6 +438,7 @@ def delete_document(document_id: str, course_id: int) -> int:
 
     if ids:
         collection.delete(ids=ids)
+    delete_image_records(document_id, course_id)
     keyword_index.invalidate_course(course_id)
 
     return len(ids)
@@ -663,6 +703,11 @@ def expand_with_neighbours(matches: list[dict], course_id: int, neighbour_hits: 
     best-ranked hit; ``chunk_count``, ``chunk_range`` (first, last index) and
     ``chunk_ends`` (index -> end offset in the text) describe what it contains.
     Chunks indexed before ``chunk_index`` existed are left as is.
+
+    Topic boundaries are kept: a chunk is never merged with a neighbour under a
+    different heading (e.g. the "Crossover" slide with the next "Mutation"
+    slide), so a passage, and the figures found through it, stays on one topic.
+    Chunks without headings (plain text, untitled pages) merge as before.
     """
     wanted: dict[str, set[int]] = {}
     for position, match in enumerate(matches):
@@ -678,17 +723,26 @@ def expand_with_neighbours(matches: list[dict], course_id: int, neighbour_hits: 
         return matches
 
     texts: dict[tuple[str, int], str] = {}
+    headings: dict[tuple[str, int], str] = {}
     for document_id, indexes in wanted.items():
         needed = sorted(i for i in indexes if i >= 0)
         for row in _fetch_chunks(course_id, document_id, {"chunk_index": {"$in": needed}}):
-            texts[(document_id, _chunk_index(row))] = row["text"]
+            key = (document_id, _chunk_index(row))
+            texts[key] = row["text"]
+            headings[key] = str(row["metadata"].get("heading") or "").strip()
+
+    def same_topic(document_id: str, before: int, after: int) -> bool:
+        # Unheaded chunks merge as before; two different headings never do.
+        first, second = headings[(document_id, before)], headings[(document_id, after)]
+        return not first or not second or first == second
 
     runs: dict[tuple[str, int], tuple[int, ...]] = {}
     for document_id in wanted:
         present = sorted(i for (doc, i) in texts if doc == document_id)
         run: list[int] = []
         for index in present + [None]:
-            if run and (index is None or index != run[-1] + 1):
+            if run and (index is None or index != run[-1] + 1
+                        or not same_topic(document_id, run[-1], index)):
                 for member in run:
                     runs[(document_id, member)] = tuple(run)
                 run = []
@@ -732,3 +786,179 @@ def ordered_document_chunks(document_id: str, course_id: int,
     """
     extra = ({"heading": heading},) if heading else ()
     return _fetch_chunks(course_id, document_id, *extra)
+
+
+# --------------------------------------------------------------------------- image index
+# Images from course documents are searchable on their own (see image_descriptions
+# for what is indexed). They live in a second collection of the same Chroma
+# database and embedding space, so text retrieval never sees an image record and
+# image candidates have their own identity and scores. Every image record carries
+# the same access metadata as the document's chunks (course, owner, visibility,
+# retrieval flag); deleting a document or toggling its retrieval updates both.
+
+_open_text_collection = get_collection     # bound here, so a patched get_collection is not used
+
+
+def get_image_collection():
+    """The image collection paired with the active text collection (same embedding identity)."""
+    global _image_collection
+    _open_text_collection()                  # opens the client / switches identity first
+    with _lock:
+        if _image_collection is None:
+            name = f"{(_collection_name or 'ragassistant')[:58]}_img"
+            _image_collection = _client.get_or_create_collection(
+                name=name, metadata={"hnsw:space": "cosine", "kind": "document_images"})
+        return _image_collection
+
+
+def _image_where(document_id: str, course_id: int) -> dict:
+    return {"$and": [{"document_id": str(document_id)}, {"course_id": int(course_id)}]}
+
+
+def delete_image_records(document_id: str, course_id: int) -> int:
+    """Remove a document's image records from the image index; return how many."""
+    collection = get_image_collection()
+    found = collection.get(where=_image_where(document_id, course_id), include=[])
+    ids = found.get("ids", [])
+    if ids:
+        collection.delete(ids=ids)
+    return len(ids)
+
+
+def _set_image_retrieval(document_id: str, course_id: int, enabled: bool) -> None:
+    collection = get_image_collection()
+    found = collection.get(where=_image_where(document_id, course_id), include=["metadatas"])
+    ids = found.get("ids", [])
+    if ids:
+        collection.update(ids=ids, metadatas=[{**dict(m or {}), "retrieval_enabled": bool(enabled)}
+                                              for m in found.get("metadatas") or []])
+
+
+def index_image_records(document_id: str, filename: str, course_id: int, owner_id: int,
+                        records: list[dict], retrieval_enabled: bool | None = None) -> int:
+    """Replace a document's image records; return how many were stored.
+
+    ``records``: ``{"image_id", "text" (embedded), "keywords" (keyword search
+    text), "page", "heading", "classification", "image_type"}``. The access
+    metadata copies the document's chunks: ``retrieval_enabled=None`` reads the
+    flag from the chunks (True when there are none).
+    """
+    collection = get_image_collection()
+    if retrieval_enabled is None:
+        chunk = get_collection().get(where=_image_where(document_id, course_id), limit=1,
+                                     include=["metadatas"])
+        metadatas = chunk.get("metadatas") or []
+        retrieval_enabled = bool((metadatas[0] or {}).get("retrieval_enabled", True)) if metadatas else True
+    old = collection.get(where=_image_where(document_id, course_id), include=["documents", "embeddings"])
+    known = dict(zip(old.get("documents") or [], _vectors(old.get("embeddings"))))
+    delete_image_records(document_id, course_id)
+    if not records:
+        keyword_index.invalidate_course(course_id)
+        return 0
+    try:
+        for offset in range(0, len(records), 100):
+            batch = records[offset:offset + 100]
+            vectors = _embed_reusing([record["text"] for record in batch], known)
+            collection.add(
+                ids=[f"img_{record['image_id']}" for record in batch],
+                documents=[record["text"] for record in batch],
+                embeddings=vectors,
+                metadatas=[{
+                    "document_id": str(document_id), "filename": filename[:255],
+                    "course_id": int(course_id), "owner_id": int(owner_id),
+                    "visibility": COURSE_VISIBILITY, "retrieval_enabled": bool(retrieval_enabled),
+                    "image_id": record["image_id"],
+                    "page": int(record["page"]) if record.get("page") else -1,
+                    "heading": str(record.get("heading") or "")[:200],
+                    "classification": str(record.get("classification") or "uncertain"),
+                    "image_type": str(record.get("image_type") or "other"),
+                    "keywords": str(record.get("keywords") or "")[:4000],
+                } for record in batch],
+            )
+    except Exception:
+        delete_image_records(document_id, course_id)
+        raise
+    finally:
+        keyword_index.invalidate_course(course_id)
+    return len(records)
+
+
+def _load_image_corpus(collection, course_id: int) -> tuple[list[str], list[str]]:
+    """All searchable image records of a course, for the image keyword index."""
+    ids: list[str] = []
+    texts: list[str] = []
+    offset = 0
+    while True:
+        result = collection.get(where=_course_where(course_id), limit=2000, offset=offset,
+                                include=["documents", "metadatas"])
+        batch = result.get("ids", [])
+        if not batch:
+            break
+        for record_id, document, metadata in zip(batch, result.get("documents") or [],
+                                                 result.get("metadatas") or []):
+            ids.append(record_id)
+            texts.append(f"{document or ''} {(metadata or {}).get('keywords', '')}")
+        offset += len(batch)
+    return ids, texts
+
+
+def search_images(queries: list[str], course_id: int, include_course_documents: bool,
+                  top_k: int) -> list[dict]:
+    """Dense + keyword search over the course's image records, fused with RRF.
+
+    Rows: ``{"image_id", "document_id", "metadata", "distance", "score",
+    "methods"}`` best first, where ``methods`` says which searches found it
+    (``dense``, ``keyword``). Every row is read with the same course/retrieval/
+    visibility filter as text retrieval.
+    """
+    if not include_course_documents:
+        return []
+    queries = list(dict.fromkeys(q.strip() for q in queries if q and q.strip()))[:MAX_QUERIES]
+    if not queries:
+        return []
+    collection = get_image_collection()
+    where = _course_where(course_id)
+    pool = max(1, min(MAX_CANDIDATES, top_k * 3))
+    vectors = embed_texts(queries, task_type="RETRIEVAL_QUERY")
+    keyword = keyword_index.get_course_index(
+        "images:" + get_settings().embedding_identity, course_id,
+        lambda: _load_image_corpus(collection, course_id))
+    scores: dict[str, float] = {}
+    methods: dict[str, set[str]] = {}
+    rows: dict[str, dict] = {}
+    for query, vector in zip(queries, vectors):
+        result = collection.query(query_embeddings=[vector], n_results=pool, where=where,
+                                  include=["metadatas", "embeddings"])
+        for rank, record_id in enumerate(result["ids"][0], 1):
+            scores[record_id] = scores.get(record_id, 0.0) + 1.0 / (RRF_K + rank)
+            methods.setdefault(record_id, set()).add("dense")
+            rows.setdefault(record_id, {"metadata": result["metadatas"][0][rank - 1] or {},
+                                        "embedding": result["embeddings"][0][rank - 1]})
+        for rank, (record_id, _) in enumerate(keyword.search(query, pool), 1):
+            scores[record_id] = scores.get(record_id, 0.0) + 1.0 / (RRF_K + rank)
+            methods.setdefault(record_id, set()).add("keyword")
+    missing = [record_id for record_id in scores if record_id not in rows]
+    if missing:
+        fetched = collection.get(ids=missing, where=where, include=["metadatas", "embeddings"])
+        for i, record_id in enumerate(fetched.get("ids", [])):
+            rows[record_id] = {"metadata": fetched["metadatas"][i] or {},
+                               "embedding": fetched["embeddings"][i]}
+    results = []
+    for record_id in sorted(scores, key=scores.get, reverse=True):
+        row = rows.get(record_id)
+        if row is None:                      # keyword hit that no longer passes the filter
+            continue
+        embedding = row["embedding"]
+        metadata = row["metadata"]
+        results.append({
+            "image_id": str(metadata.get("image_id", "")),
+            "document_id": str(metadata.get("document_id", "")),
+            "metadata": metadata,
+            "distance": (min(_cosine_distance(v, embedding) for v in vectors)
+                         if embedding is not None and len(embedding) else None),
+            "score": scores[record_id],
+            "methods": sorted(methods.get(record_id, ())),
+        })
+        if len(results) >= top_k:
+            break
+    return results

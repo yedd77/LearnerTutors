@@ -38,6 +38,10 @@ class ChatRequest(BaseModel):
     # Tool ids this request must never use, e.g. ["exam_generation"] when Moodle has
     # turned /exam off for the user in this course. Omitted or [] changes nothing.
     disabled_tools: list[str] = Field(default_factory=list, max_length=20)
+    # Optional id of the student's chat session (e.g. Moodle's conversation id). It only
+    # scopes a short-lived cache of figure-relevance verdicts together with course_id and
+    # user_id; it never grants access. Without it nothing is cached across requests.
+    session_id: str | None = Field(default=None, max_length=100)
 
     @field_validator("disabled_tools")
     @classmethod
@@ -133,8 +137,9 @@ class ImageItem(BaseModel):
     """A figure from a course document.
 
     ``placed`` means the answer contains ``[marker]`` (e.g. ``[IMG1]``) where the
-    figure belongs; unplaced figures come from the same passages and can be
-    shown after the answer. Moodle fetches the PNG from ``path`` (relative to
+    figure belongs. Only placed figures are returned, after an LLM check that
+    the figure helps answer the question; ``placed`` is therefore always true
+    and kept for compatibility. Moodle fetches the PNG from ``path`` (relative to
     the backend URL) with the API key, after checking the user's course access.
     """
     marker: str
@@ -177,8 +182,9 @@ class IndexJobResponse(BaseModel):
     """A background indexing job (``POST /documents/index-jobs``, ``GET /documents/index-jobs/{id}``).
 
     ``status``: queued, processing, ready, failed or cancelled. ``stage`` names
-    the current step (queued, starting, extracting, analysing, embedding,
-    images, suggestions, done, failed, cancelled, interrupted) and ``progress``
+    the current step (queued, starting, extracting, analysing, finding figures,
+    describing, embedding, images, suggestions, done, failed, cancelled,
+    interrupted) and ``progress``
     is 0-100. On failure ``error`` is a client-safe message and ``error_code``
     the HTTP status the synchronous endpoint would have returned. ``result``
     is the ``IndexResponse`` body once ready. Timestamps are ISO-8601 UTC.

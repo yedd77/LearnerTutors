@@ -62,15 +62,84 @@ class _Images:
 
     def __init__(self) -> None:
         self.count = 0
+        self.skipped: list[dict] = []    # occurrences that could not be read at all (diagnostics)
 
-    def make(self, data: bytes, offset: int, caption: str | None, page: int | None) -> dict | None:
-        """One occurrence; ``offset`` is its character position in the section text."""
-        if not data or self.count >= MAX_IMAGE_CANDIDATES:
+    def make(self, data: bytes, offset: int, caption: str | None, page: int | None, *,
+             bbox: tuple | None = None, method: str = "embedded",
+             page_share: float | None = None, evidence: bool = False) -> dict | None:
+        """One occurrence; ``offset`` is its character position in the section text.
+
+        ``bbox`` is the image's position on the page/slide in points
+        (x0, y0, x1, y1), ``method`` how it was obtained (``embedded``,
+        ``rendered_vector``, ``vision_region``) and ``page_share`` the share of
+        the page it covers (to recognise full-page backgrounds). ``evidence`` is
+        True when the caption is a real figure caption or alt text (not a
+        fallback such as a slide title): the image belongs to a described
+        figure, so size filtering must not drop it.
+        """
+        if not data:
+            self.skipped.append({"page": page, "reason": "no_image_data", "count": 1, "method": method})
+            return None
+        if self.count >= MAX_IMAGE_CANDIDATES:
+            self.skipped.append({"page": page, "reason": "document_image_limit", "count": 1, "method": method})
             return None
         self.count += 1
         caption = " ".join((caption or "").split())[:_CAPTION_MAX_CHARS] or None
-        return {"ref": self.count, "hash": hashlib.sha256(data).hexdigest(), "data": data,
-                "offset": offset, "caption": caption, "page": page}
+        occurrence = {"ref": self.count, "hash": hashlib.sha256(data).hexdigest(), "data": data,
+                      "offset": offset, "caption": caption, "page": page, "method": method}
+        if bbox is not None:
+            occurrence["bbox"] = [round(float(v), 1) for v in bbox]
+        if page_share is not None:
+            occurrence["page_share"] = round(float(page_share), 3)
+        if evidence and caption:
+            occurrence["caption_evidence"] = True
+        return occurrence
+
+
+def _pdf_image_bytes(pdf, block: dict, xrefs: dict[int, tuple[int, int]]) -> bytes:
+    """The picture of a PDF image block as PNG, with its transparency mask applied.
+
+    ``get_text("dict")`` gives the raw image without its soft mask, so a
+    PowerPoint drop shadow (black pixels shaped by a mask) or a transparent
+    logo comes out as an opaque black box. Decoding the image object by xref
+    applies the mask and converts unusual colour spaces (CMYK, indexed, ICC)
+    and encodings (JPX, JBIG2, CCITT) through MuPDF. Inline images (no xref)
+    and any decoding failure fall back to the block's own bytes.
+    """
+    xref, smask = xrefs.get(block.get("number"), (0, 0))
+    if xref:
+        try:
+            pixmap = fitz.Pixmap(pdf, xref)
+            if pixmap.alpha:
+                pixmap = fitz.Pixmap(pixmap, 0)                       # drop alpha before masking
+            if pixmap.colorspace is not None and pixmap.colorspace.n not in (1, 3):
+                pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
+            if smask:
+                mask = fitz.Pixmap(pdf, smask)
+                if (mask.width, mask.height) == (pixmap.width, pixmap.height):
+                    pixmap = fitz.Pixmap(pixmap, mask)
+            return pixmap.tobytes("png")
+        except Exception:
+            logger.debug("document.pdf.image_decode_fallback xref=%s", xref, exc_info=True)
+    return block.get("image") or b""
+
+
+def _pdf_block_xrefs(pdf, page) -> dict[int, tuple[int, int]]:
+    """Image block number -> (xref, soft-mask xref) for a page (nested Form XObjects included)."""
+    masks = {}
+    try:
+        masks = {entry[0]: entry[1] for entry in page.get_images(full=True)}
+    except Exception:
+        logger.debug("document.pdf.image_list_failed page=%s", page.number + 1, exc_info=True)
+    found = {}
+    try:
+        for info in page.get_image_info(xrefs=True):
+            xref = int(info.get("xref") or 0)
+            if xref:
+                found[info.get("number")] = (xref, int(masks.get(xref) or 0))
+    except Exception:
+        logger.debug("document.pdf.image_info_failed page=%s", page.number + 1, exc_info=True)
+    return found
 
 
 def _section(page: int | None, text: str, heading: str | None, images: list[dict] | None = None) -> dict:
@@ -436,9 +505,13 @@ def _pdf_sections(pdf, max_pages: int, images: _Images, ocr: _Ocr | None = None)
         page_blocks = page.get_text("dict").get("blocks", [])
         if ocr is not None and not _has_text(page_blocks):
             page_blocks = ocr.blocks(page, n) or page_blocks
+        xrefs = _pdf_block_xrefs(pdf, page)
+        page_area = max(1.0, page.rect.width * page.rect.height)
         for block in page_blocks:
             if block.get("type") == 1:
-                items.append(("image", block))
+                bbox = fitz.Rect(block.get("bbox") or (0, 0, 0, 0))
+                items.append(("image", {**block, "image": _pdf_image_bytes(pdf, block, xrefs),
+                                        "page_share": abs(bbox.width * bbox.height) / page_area}))
                 continue
             if block.get("type") != 0:
                 continue
@@ -475,7 +548,9 @@ def _pdf_sections(pdf, max_pages: int, images: _Images, ocr: _Ocr | None = None)
             for line_count, (block, caption) in placed:
                 offset = len("\n".join(lines[:line_count])) - lead
                 occurrence = images.make(block.get("image") or b"", min(max(offset, 0), len(text)),
-                                         caption, n)
+                                         caption, n, bbox=block.get("bbox"),
+                                         method="rendered_vector" if block.get("rendered") else "embedded",
+                                         page_share=block.get("page_share"), evidence=bool(caption))
                 if occurrence:
                     found.append(occurrence)
             if text or found:
@@ -560,13 +635,37 @@ def _docx_sections(doc, images: _Images) -> list[dict]:
             parts.clear()
             found.clear()
 
+    def pictures(element, text: str) -> list[dict]:
+        """Pictures in an element: DrawingML (inline and floating) and legacy VML."""
+        alt = _alt_text(element.xpath(".//wp:docPr/@descr"))
+        r_ids = list(element.xpath(".//a:blip/@r:embed"))
+        try:
+            r_ids += list(element.xpath(".//v:imagedata/@r:id"))
+        except Exception:                # no VML namespace registered in this python-docx
+            pass
+        result = []
+        for r_id in dict.fromkeys(r_ids):
+            part = doc.part.related_parts.get(r_id)
+            caption = text if text and _CAPTION.match(text) else alt
+            occurrence = images.make(getattr(part, "blob", b""), len("\n".join(parts)), caption, None,
+                                     evidence=bool(caption))
+            if occurrence:
+                result.append(occurrence)
+        return result
+
     for block in doc.iter_inner_content():
         if not isinstance(block, DocxParagraph):
             # A table is its own section (or several, see _table_groups) under the
             # current heading, so a chunk never holds rows without their header.
             flush()
-            for group in _table_groups(_table_rows(block)):
-                sections.append(_section(None, group, heading))
+            groups = _table_groups(_table_rows(block))
+            # Pictures inside table cells belong to the table's (first) section.
+            table_images = pictures(block._tbl, "")
+            for g, group in enumerate(groups):
+                sections.append(_section(None, group, heading,
+                                         [dict(i, offset=len(group)) for i in table_images] if g == 0 else None))
+            if table_images and not groups:
+                sections.append(_section(None, "", heading, table_images))
             continue
         paragraph = block
         text = paragraph.text.strip()
@@ -576,27 +675,46 @@ def _docx_sections(doc, images: _Images) -> list[dict]:
             heading = text
         if text:
             parts.append(text)
-        element = paragraph._p
-        alt = _alt_text(element.xpath(".//wp:docPr/@descr"))
-        for r_id in element.xpath(".//a:blip/@r:embed"):
-            part = doc.part.related_parts.get(r_id)
-            caption = text if text and _CAPTION.match(text) else alt
-            occurrence = images.make(getattr(part, "blob", b""), len("\n".join(parts)), caption, None)
-            if occurrence:
-                found.append(occurrence)
+        found.extend(pictures(paragraph._p, text))
     flush()
     return sections
+
+
+_EMU_PER_POINT = 12700
+
+
+def _pptx_shapes(shapes):
+    """Every shape of a slide in z-order, with the members of group shapes (recursively)."""
+    for shape in shapes:
+        members = getattr(shape, "shapes", None)
+        if members is not None and shape.__class__.__name__ == "GroupShape":
+            yield from _pptx_shapes(members)
+        else:
+            yield shape
+
+
+def _pptx_bbox(shape) -> tuple | None:
+    """A shape's position on the slide in points, or None when unknown."""
+    try:
+        left, top, width, height = shape.left, shape.top, shape.width, shape.height
+    except Exception:
+        return None
+    if None in (left, top, width, height):
+        return None
+    return (left / _EMU_PER_POINT, top / _EMU_PER_POINT,
+            (left + width) / _EMU_PER_POINT, (top + height) / _EMU_PER_POINT)
 
 
 def _pptx_sections(pres, images: _Images) -> list[dict]:
     """One section per slide (text frames and tables); the slide title is the heading."""
     sections: list[dict] = []
+    slide_area = max(1.0, (pres.slide_width or 0) * (pres.slide_height or 0) / _EMU_PER_POINT ** 2)
     for n, slide in enumerate(pres.slides, 1):
         title_shape = slide.shapes.title
         title = " ".join(title_shape.text.split()) if title_shape is not None else ""
         parts: list[str] = []
         found: list[dict] = []
-        for shape in slide.shapes:
+        for shape in _pptx_shapes(slide.shapes):        # grouped pictures/text included
             if getattr(shape, "has_text_frame", False) and shape.text.strip():
                 parts.append(shape.text.strip())
             if getattr(shape, "has_table", False):
@@ -606,8 +724,12 @@ def _pptx_sections(pres, images: _Images) -> list[dict]:
                 blob = shape.image.blob          # pictures and picture placeholders
             except (AttributeError, ValueError, KeyError):
                 continue
-            caption = _alt_text(shape._element.xpath(".//p:cNvPr/@descr")) or title
-            occurrence = images.make(blob, len("\n".join(parts)), caption, n)
+            alt = _alt_text(shape._element.xpath(".//p:cNvPr/@descr"))
+            caption = alt or title                  # the slide title is only a fallback label
+            bbox = _pptx_bbox(shape)
+            share = (abs((bbox[2] - bbox[0]) * (bbox[3] - bbox[1])) / slide_area) if bbox else None
+            occurrence = images.make(blob, len("\n".join(parts)), caption, n, bbox=bbox, page_share=share,
+                                     evidence=bool(alt))
             if occurrence:
                 found.append(occurrence)
         if parts or found:
@@ -648,7 +770,17 @@ def _markdown_sections(text: str) -> list[dict]:
 
 
 def extract_sections(filename: str, content: bytes) -> list[dict]:
-    """Return the document's text as ``[{"page", "text", "heading"?, "images"?}, ...]``.
+    """``extract_document`` without the skipped-image report."""
+    return extract_document(filename, content)[0]
+
+
+def extract_document(filename: str, content: bytes) -> tuple[list[dict], list[dict]]:
+    """Return ``(sections, skipped_images)``; see below for the sections.
+
+    ``skipped_images`` lists image occurrences that could not be read at all
+    (``{"page", "reason", "method"}``), for the image diagnostics.
+
+    Sections: the document's text as ``[{"page", "text", "heading"?, "images"?}, ...]``.
 
     - PDF: one section per page with text (PyMuPDF), up to ``MAX_PAGES``, split
       where a larger-font heading starts. Pages without a text layer are
@@ -663,8 +795,9 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
 
     ``heading`` is present only when the document provides one. ``images`` lists
     embedded images (PDF, DOCX, PPTX) as ``{"ref", "hash", "data", "offset",
-    "caption", "page"}``, where ``offset`` is the image's character position in
-    ``text``; see document_images for filtering and storage. Raises
+    "caption", "page", "method", "bbox"?, "page_share"?}``, where ``offset`` is
+    the image's character position in ``text``; see document_images for
+    filtering and storage. Raises
     DocumentParseError for unsupported types, parser failures, the page limit,
     or when no text is found (the message says whether OCR was off or unavailable).
     """
@@ -704,4 +837,4 @@ def extract_sections(filename: str, content: bytes) -> list[dict]:
             raise DocumentParseError("No extractable text found. Scanned PDFs need OCR, which is "
                                      "turned off on the server (PDF_OCR_ENABLED).")
         raise DocumentParseError("No extractable text found, even with OCR.")
-    return sections
+    return sections, images.skipped

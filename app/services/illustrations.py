@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
 from app.config import get_settings
+from app.services import api_usage
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE_DIR = ROOT / "storage" / "illustrations"
@@ -74,19 +75,25 @@ def _generate_openai_image(prompt: str, settings: Any, api_key: str,
     """Generate a 1024x1024 PNG with the OpenAI images API and return its bytes."""
     if not settings.image_model:
         raise RuntimeError("Image generation model is not configured in Moodle settings.")
-    response = requests.post(
-        f"{settings.openai_base_url.rstrip('/')}/images/generations",
-        headers={"Authorization": f"Bearer {api_key}"},
-        json={
-            "model": settings.image_model,
-            "prompt": prompt,
-            "size": "1024x1024",
-            "quality": quality,
-            "output_format": "png",
-            "n": 1,
-        },
-        timeout=max(settings.openai_timeout_seconds, 180),
-    )
+    try:
+        response = requests.post(
+            f"{settings.openai_base_url.rstrip('/')}/images/generations",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": settings.image_model,
+                "prompt": prompt,
+                "size": "1024x1024",
+                "quality": quality,
+                "output_format": "png",
+                "n": 1,
+            },
+            timeout=max(settings.openai_timeout_seconds, 180),
+        )
+    except BaseException:
+        api_usage.record_request("openai", settings.image_model, ok=False, operation_name="image_generation")
+        raise
+    api_usage.record_request("openai", settings.image_model, ok=getattr(response, "status_code", 200) < 400,
+                           operation_name="image_generation")
     try:
         response.raise_for_status()
         encoded = response.json()["data"][0]["b64_json"]
@@ -108,13 +115,14 @@ def _generate_gemini_image(prompt: str, settings: Any, api_key: str) -> bytes:
         from google.genai import types
 
         client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=settings.image_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_modalities=["TEXT", "IMAGE"],
-            ),
-        )
+        with api_usage.operation("image_generation"):
+            response = api_usage.counted("gemini", settings.image_model, lambda: client.models.generate_content(
+                model=settings.image_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["TEXT", "IMAGE"],
+                ),
+            ), usage=lambda _: None)
         for candidate in response.candidates or []:
             content = getattr(candidate, "content", None)
             for part in getattr(content, "parts", []) or []:

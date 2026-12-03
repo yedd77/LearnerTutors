@@ -17,6 +17,7 @@ from typing import Any, NamedTuple, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings, apply_tracing_policy, get_settings
+from app.services import api_usage
 from app.prompt_builder import build_prompt_bundle
 from app.prompt_router import RouteResult
 
@@ -40,10 +41,12 @@ class ProviderError(RuntimeError):
     pass a shorter one, so provider internals stay in the server logs.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False, public_message: str | None = None):
+    def __init__(self, message: str, *, retryable: bool = False, public_message: str | None = None,
+                 retry_after: float | None = None):
         super().__init__(message)
         self.retryable = retryable
         self.public_message = public_message or message
+        self.retry_after = retry_after       # seconds the provider asked us to wait (429/503), if sent
 
 
 class _Labels(NamedTuple):
@@ -134,12 +137,15 @@ def _drop_rejected_temperature(exc: BaseException, provider: str, model: str) ->
 
 def _invoke(provider: str, model: str, lc_messages: list, *, json_mode: bool = False) -> Any:
     """``invoke`` a fresh model, retrying once without temperature if the model rejects it."""
+    llm = _chat_model(provider, model, json_mode=json_mode)      # building sends nothing
     try:
-        return _chat_model(provider, model, json_mode=json_mode).invoke(lc_messages)
+        return api_usage.counted(provider, model, lambda: llm.invoke(lc_messages))
     except Exception as exc:
         if not _drop_rejected_temperature(exc, provider, model):
             raise
-    return _chat_model(provider, model, json_mode=json_mode).invoke(lc_messages)
+    llm = _chat_model(provider, model, json_mode=json_mode)
+    with api_usage.retrying():
+        return api_usage.counted(provider, model, lambda: llm.invoke(lc_messages))
 
 
 async def _ainvoke(provider: str, model: str, lc_messages: list, *, json_mode: bool = False,
@@ -156,14 +162,17 @@ async def _ainvoke(provider: str, model: str, lc_messages: list, *, json_mode: b
             llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
         return llm.with_structured_output(schema) if schema is not None else llm
 
+    llm = build()                                               # building sends nothing
     try:
-        return await build().ainvoke(lc_messages)
+        return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         if not _drop_rejected_temperature(exc, provider, model):
             raise
-    return await build().ainvoke(lc_messages)
+    llm = build()
+    with api_usage.retrying():
+        return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
 
 
 def _chat_model(provider: str, model: str, *, json_mode: bool = False,
@@ -289,6 +298,26 @@ def _http_details(exc: BaseException) -> tuple[int | None, str]:
 _RETRYABLE_STATUSES = {408, 429}
 
 
+def _retry_after(exc: BaseException) -> float | None:
+    """Seconds from a ``Retry-After`` header anywhere in the cause chain (None when absent)."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        headers = getattr(getattr(current, "response", None), "headers", None)
+        try:
+            value = headers.get("retry-after") if headers is not None else None
+        except Exception:
+            value = None
+        if value is not None:
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                return None                      # an HTTP date: fall back to the normal backoff
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _is_connection_failure(exc: BaseException) -> bool:
     """True if a timeout or network error appears anywhere in the cause chain."""
     import httpx
@@ -312,7 +341,8 @@ def _langchain_error(exc: Exception, provider: str, labels: _Labels) -> Provider
     if status is not None:
         return ProviderError(f"{provider} returned HTTP {status}: {body}",
                              retryable=status in _RETRYABLE_STATUSES or status >= 500,
-                             public_message=f"{provider} returned HTTP {status}.")
+                             public_message=f"{provider} returned HTTP {status}.",
+                             retry_after=_retry_after(exc))
     return ProviderError(f"{provider} {labels.failed}: {type(exc).__name__}: {exc}",
                          retryable=_is_connection_failure(exc),
                          public_message=f"{provider} {labels.failed}.")
@@ -518,6 +548,74 @@ async def check_generation(provider: str, model: str, settings: Settings) -> str
         return _finish(_message_text(result), provider, _GENERATION)
     except asyncio.CancelledError:
         raise
+    except ProviderError:
+        raise
+    except Exception as exc:
+        raise _langchain_error(exc, provider, _GENERATION) from exc
+
+
+def vision_api_key(provider: str, settings: Settings) -> str:
+    """The Moodle vision key for ``provider``, else the chat key (Moodle, then .env).
+
+    Every vision request (image analysis, the vision relevance judge, PDF figure
+    recovery, the vision configuration check) uses this key, through ``describe_image``.
+    """
+    if provider == "openai":
+        return settings.vision_openai_api_key or settings.openai_api_key
+    if provider == "gemini":
+        return settings.vision_gemini_api_key or settings.gemini_api_key
+    return ""
+
+
+def _vision_settings(provider: str, settings: Settings) -> Settings:
+    """``settings`` with the vision key in the provider's key field (for ``_chat_model``)."""
+    field = {"openai": "openai_api_key", "gemini": "gemini_api_key"}.get(provider)
+    if field is None:
+        return settings
+    return settings.model_copy(update={field: vision_api_key(provider, settings)})
+
+
+def describe_image(image: bytes, instructions: str, provider: str, model: str,
+                   settings: Settings | None = None, *, json_mode: bool = False) -> str:
+    """Send one PNG with ``instructions`` to a vision-capable chat model; return its text.
+
+    Sync, for indexing threads. ``settings`` overrides ``get_settings()`` (the
+    admin configuration test). The image goes as a base64 data URL, which the
+    LangChain OpenAI, Gemini and Ollama chat models all accept. ``json_mode``
+    asks the provider for a JSON object (the caller still validates it). No
+    fallback model is tried; failures are raised as ProviderError.
+    """
+    import base64
+    from langchain_core.messages import HumanMessage
+
+    settings = settings or get_settings()
+    provider = (provider or "").lower()
+    model = (model or "").strip()
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ProviderError(f"Unsupported vision provider: {provider}")
+    if not model:
+        raise ProviderError(f"No vision model configured for provider '{provider}'.")
+    if provider in ("openai", "gemini") and not vision_api_key(provider, settings):
+        label = "OpenAI" if provider == "openai" else "Gemini"
+        raise ProviderError(f"No {label} API key is configured for the vision model.")
+    settings = _vision_settings(provider, settings)       # never the chat key when a vision key is set
+    mime = "image/jpeg" if image[:2] == bytes([0xFF, 0xD8]) else "image/png"
+    data_url = f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
+    messages = [HumanMessage(content=[
+        {"type": "text", "text": instructions},
+        {"type": "image_url", "image_url": {"url": data_url}},
+    ])]
+    try:
+        llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
+        try:
+            result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
+        except Exception as exc:
+            if not _drop_rejected_temperature(exc, provider, model):
+                raise
+            llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
+            with api_usage.retrying():
+                result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
+        return _finish(_message_text(result), provider, _GENERATION)
     except ProviderError:
         raise
     except Exception as exc:

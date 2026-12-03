@@ -14,6 +14,7 @@ from pptx.util import Inches
 
 from app.prompt_builder import _core_prompt
 from app.services import document_images as images_service
+from app.services import retrieval
 from app.services.chunker import chunk_sections
 from app.services.document_parser import extract_sections
 from helpers import chat_body
@@ -22,8 +23,28 @@ CHAT = "/api/v1/chat"
 
 
 def png(width=200, height=150, colour=(200, 30, 30)) -> bytes:
+    """A picture with some content (a flat colour block would be filtered as a fill/shadow)."""
+    from PIL import ImageDraw
+
+    image = Image.new("RGB", (width, height), colour)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((width // 4, height // 4, width * 3 // 4, height * 3 // 4), fill=(20, 20, 20))
+    draw.line((0, 0, width, height), fill=(250, 250, 250), width=3)
     buffer = BytesIO()
-    Image.new("RGB", (width, height), colour).save(buffer, "PNG")
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def flat_png(width=200, height=150, colour=(0, 0, 0), alpha=None) -> bytes:
+    """A uniform image, e.g. a drop shadow (black, shape only in the alpha channel)."""
+    if alpha is None:
+        image = Image.new("RGB", (width, height), colour)
+    else:
+        image = Image.new("RGBA", (width, height), (*colour, 0))
+        mask = Image.linear_gradient("L").resize((width, height)).point(lambda v: v * alpha // 255)
+        image.putalpha(mask)
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
     return buffer.getvalue()
 
 
@@ -56,9 +77,12 @@ def ask(client, auth, question, **extra):
     return response.json()
 
 
-def occurrence(ref, offset, data=None, digest=None, caption=None, page=1):
-    return {"ref": ref, "hash": digest or f"h{ref}", "data": data or png(), "offset": offset,
-            "caption": caption, "page": page}
+def occurrence(ref, offset, data=None, digest=None, caption=None, page=1, page_share=None):
+    image = {"ref": ref, "hash": digest or f"h{ref}", "data": data or png(), "offset": offset,
+             "caption": caption, "page": page, "method": "embedded"}
+    if page_share is not None:
+        image["page_share"] = page_share
+    return image
 
 
 # --------------------------------------------------------------------------- extraction
@@ -137,18 +161,30 @@ def stored(course_id, document_id):
     return images_service._manifest(course_id, document_id)
 
 
-def test_store_filters_icons_logos_and_unreadable_files():
+def test_store_filters_icons_backgrounds_shadows_and_unreadable_files():
     sections = [{"page": 1, "text": "t", "images": [
         occurrence(1, 0, data=png(50, 50)),                                  # icon
         occurrence(2, 0, digest="logo"), occurrence(3, 0, digest="logo"),
-        occurrence(4, 0, digest="logo"),                                     # repeated logo
+        occurrence(4, 0, digest="logo"),                                     # repeated small logo: kept once
         occurrence(5, 0, data=b"not an image"),                              # e.g. EMF
         occurrence(6, 0, data=png(3200, 800)),                               # kept, scaled down
+        *[occurrence(7 + i, 0, digest="bg", page_share=1.0, data=png(colour=(0, 90, 0)))
+          for i in range(3)],                                                # slide background
+        occurrence(10, 0, data=flat_png(alpha=110)),                         # drop shadow
+        occurrence(11, 0, data=flat_png(colour=(255, 255, 255))),            # blank box
     ]}]
-    chunks = [{"chunk_index": 0, "image_refs": [1, 2, 3, 4, 5, 6]}]
+    chunks = [{"chunk_index": 0, "image_refs": list(range(1, 12))}]
     assert images_service.store_document_images(1, "doc", sections, chunks) == 1
-    [entry] = stored(1, "doc")
-    assert (entry["width"], entry["height"]) == (1600, 400) and entry["anchor"] == 0
+    [wide] = stored(1, "doc")
+    assert (wide["width"], wide["height"]) == (1600, 400) and wide["anchor"] == 0
+    assert (wide["original_width"], wide["original_height"]) == (3200, 800)
+    assert wide["method"] == "embedded" and wide["content_hash"] == "h6"
+    skipped = images_service.read_manifest(1, "doc")["skipped"]
+    reasons = {}
+    for row in skipped:                                  # one row per distinct picture; sum the counts
+        reasons[row["reason"]] = reasons.get(row["reason"], 0) + row["count"]
+    assert reasons == {"below_minimum_dimensions": 1, "likely_decorative_icon": 3,
+                       "unreadable_image": 1, "repeated_background": 3, "low_information_image": 2}
 
 
 def test_reindex_replaces_and_delete_removes_images():
@@ -170,27 +206,57 @@ def test_manifest_of_another_course_is_never_read():
     assert stored(2, "doc") == []
 
 
-# --------------------------------------------------------------------------- attaching / markers
-def test_attach_uses_the_anchor_window_and_offsets(monkeypatch):
-    manifest = [{"image_id": "a" * 32, "anchor": 3, "caption": "before", "page": 1},
-                {"image_id": "b" * 32, "anchor": 5, "caption": "inside", "page": 1},
-                {"image_id": "c" * 32, "anchor": 9, "caption": None, "page": 4}]
+# --------------------------------------------------------------------------- page candidates / context
+def test_page_candidates_stay_inside_the_passage_and_its_heading(monkeypatch):
+    manifest = [{"image_id": "a" * 32, "anchor": 3, "caption": "previous slide", "page": 1},
+                {"image_id": "b" * 32, "anchor": 5, "caption": "inside", "page": 2, "heading": "Mutation"},
+                {"image_id": "c" * 32, "anchor": 6, "caption": "other topic", "page": 2,
+                 "heading": "Crossover"},
+                {"image_id": "d" * 32, "anchor": 9, "caption": None, "page": 4}]
     monkeypatch.setattr(images_service, "_manifest", lambda course, doc: manifest)
-    passage = {"text": "0123456789ABCDEF", "metadata": {"document_id": "d", "filename": "d.pdf"},
+    passage = {"text": "0123456789ABCDEF",
+               "metadata": {"document_id": "d", "filename": "d.pdf", "heading": "Mutation"},
                "chunk_range": (4, 6), "chunk_ends": {4: 5, 5: 10, 6: 16}}
-    images = images_service.attach_images([passage], 1)
-    assert [(i["marker"], i["caption"], i["offset"]) for i in images] == [
-        ("IMG1", "before", 0), ("IMG2", "inside", 10)]
+    found = images_service.page_candidates([passage], 1)
+    assert [c["entry"]["caption"] for c in found] == ["inside"]
+    assert found[0]["document_id"] == "d" and found[0]["filename"] == "d.pdf"
 
 
-def test_markers_are_inserted_into_the_context_only():
+def test_figures_are_listed_after_the_passages_not_inside_them():
     from app.services.retrieval import build_context_and_sources
 
     passage = {"chunk_id": "c", "text": "Before. After.", "metadata": {"document_id": "d", "page": 1}}
     context, _ = build_context_and_sources(
-        [passage], [{"marker": "IMG1", "caption": "Krebs cycle", "passage": 0, "offset": 7}])
-    assert "Before.\n[IMG1: Krebs cycle]\nAfter." in context
+        [passage], [{"marker": "IMG1", "caption": "Krebs [cycle]", "filename": "d.pdf", "page": 3,
+                     "heading": "Energy", "description": "A circular diagram with eight steps."}])
+    assert "[S1] File: Unknown; page/slide: 1\nBefore. After." in context
+    assert "[IMG1] File: d.pdf; page/slide: 3; section: Energy" in context
+    assert "Caption: Krebs cycle" in context and "Shows: A circular diagram with eight steps." in context
+    assert context.index("[S1]") < context.index("[IMG1]")
     assert passage["text"] == "Before. After."
+
+
+def test_figure_gets_its_passage_and_why_it_helps_but_no_surrounding_text():
+    # Surrounding document text goes to the relevance judge only; an approved
+    # figure is described to the answer model by its caption/analysis.
+    context, _ = retrieval.build_context_and_sources(
+        [{"chunk_id": "c1", "text": "Crossover swaps genes.", "metadata": {"filename": "w9.pdf", "page": 4}}],
+        [{"marker": "IMG1", "filename": "w9.pdf", "page": 4, "caption": "image on page 4",
+          "description": "", "passage": 1, "reason": "Shows the swap the answer explains.",
+          "text_before": "Single-point crossover:", "text_after": "Children keep both parents' genes."}])
+    figures = context.split("[IMG1]", 1)[1]
+    assert "Belongs with: [S1]" in figures
+    assert "Why it helps: Shows the swap the answer explains." in figures
+    assert "Single-point crossover:" not in figures and "Children keep" not in figures
+    assert "Caption:" not in figures                      # the generic label is not a caption
+
+
+def test_described_figure_does_not_repeat_surrounding_text():
+    context, _ = retrieval.build_context_and_sources(
+        [{"chunk_id": "c1", "text": "x", "metadata": {"page": 1}}],
+        [{"marker": "IMG1", "page": 1, "caption": "Fig 1", "description": "A flowchart.",
+          "text_before": "before", "text_after": "after"}])
+    assert "Shows: A flowchart." in context and "Text before it" not in context
 
 
 def test_resolve_markers_keeps_only_supplied_markers_once():
@@ -245,10 +311,80 @@ def test_answers_within_the_limit_are_unchanged(text):
     assert stats == {"over_limit": 0}
 
 
-def test_inline_dropped_marker_keeps_the_surrounding_text():
+def test_inline_markers_move_after_their_sentence():
+    # The frontend only renders a figure for a line holding just [IMGn].
     answer, _ = images_service.resolve_markers(
         "See [IMG1] and [IMG2] and [IMG3] here.", _three_images())
-    assert answer == "See [IMG1] and [IMG2] and  here."
+    assert answer == "See and and here.\n\n[IMG1]\n\n[IMG2]"
+
+
+@pytest.mark.parametrize("line", [
+    "[IMG1]: This figure illustrates the effect of mutation.",
+    "[IMG1] - This figure illustrates the effect of mutation.",
+    "[IMG1: Mutation] This figure illustrates the effect of mutation.",
+])
+def test_marker_with_a_caption_on_its_line_gets_its_own_line(line):
+    answer, resolved = images_service.resolve_markers(
+        f"Mutation flips a gene.\n\n{line}\n\nDone.", _three_images())
+    assert answer == ("Mutation flips a gene.\n\n[IMG1]\n\n"
+                      "This figure illustrates the effect of mutation.\n\nDone.")
+    assert resolved[0]["placed"] is True
+
+
+def test_figure_cited_by_caption_number_becomes_its_marker():
+    images = [{"marker": "IMG1", "caption": "Fig. 29.1 represents a typical plasma concentration profile"},
+              {"marker": "IMG2", "caption": "FIGURE 29.2 Loading and maintenance dose."}]
+    answer, resolved = images_service.resolve_markers(
+        "C0 is the peak.\n\n### Figures\n\n- [Fig. 29.1B]: This figure shows C0 and Cmin.\n\nEnd.", images)
+    assert "\n\n[IMG1]\n\n" in answer and "Fig. 29.1B" not in answer
+    assert [i["placed"] for i in resolved] == [True, False]
+
+
+@pytest.mark.parametrize("section", [
+    "**Figure:**\nThis figure illustrates the process of crossing-over during meiosis.",
+    "Figure:\n\nThis figure illustrates the process of crossing-over during meiosis.",
+    "### Figures\n\n- [Fig. 29.1B]: This figure illustrates the plasma concentration profile.",
+    "This diagram shows the chiasmata linking the chromosomes.",
+    # Label and description on one line (seen from qwen2.5:7b-instruct).
+    "Figure : This diagram illustrates the effect of mutation in a simple genetic algorithm.",
+    "**Figure**: This diagram illustrates the effect of mutation.",
+    "**Figure 2:** A single bit flip produces a new solution.",
+    "*Figure*: Mutation flips one bit.",
+    "- Fig. 3 – The mutated offspring differs in one gene.",
+    "Diagram: Each bit has a 1% chance of flipping.",
+])
+def test_description_of_an_unshown_figure_is_removed(section):
+    answer, resolved = images_service.resolve_markers(
+        f"Crossing-over swaps segments.\n\n{section}\n\nThis keeps diversity.", [])
+    assert answer == "Crossing-over swaps segments.\n\nThis keeps diversity."
+    assert resolved == []
+
+
+def test_figure_text_stays_when_a_figure_is_shown_or_is_part_of_the_explanation():
+    shown = "Mutation.\n\n[IMG1]\n\nThis figure illustrates the effect of mutation."
+    assert images_service.resolve_markers(shown, _three_images())[0] == shown
+    prose = "Figure skating is unrelated.\n\nThe figures show a 20% rise in the data."
+    assert images_service.resolve_markers(prose, [])[0] == prose
+    # A shown figure keeps its one-line label text.
+    labelled = "Mutation.\n\n[IMG1]\n\nFigure: one bit flips."
+    assert images_service.resolve_markers(labelled, _three_images())[0] == labelled
+    # Only the label line goes; the rest of its paragraph stays.
+    mixed = "Mutation rate is 1%.\nFigure: A bit flip.\nLow rates keep good solutions."
+    assert (images_service.resolve_markers(mixed, [])[0]
+            == "Mutation rate is 1%.\nLow rates keep good solutions.")
+
+
+def test_figure_number_not_supplied_or_ambiguous_is_left_alone():
+    images = [{"marker": "IMG1", "caption": "Figure 3 A"}, {"marker": "IMG2", "caption": "Figure 3 B"}]
+    answer, resolved = images_service.resolve_markers("See [Fig. 3] and [Figure 9].", images)
+    assert answer == "See [Fig. 3] and [Figure 9]."
+    assert not any(i["placed"] for i in resolved)
+
+
+def test_answer_that_is_only_a_captioned_marker_still_renders_the_figure():
+    answer, _ = images_service.resolve_markers(
+        "[IMG1]: This figure illustrates the effect of mutation.", _three_images())
+    assert answer.split("\n\n") == ["[IMG1]", "This figure illustrates the effect of mutation."]
 
 
 def test_answer_format_prompt_explains_figure_markers():
@@ -258,11 +394,16 @@ def test_answer_format_prompt_explains_figure_markers():
 
 
 # --------------------------------------------------------------------------- end to end
-def test_answer_places_the_figure_and_moodle_can_fetch_it(client, auth, stub_generation):
+def test_answer_places_the_figure_and_moodle_can_fetch_it(client, auth, stub_generation, figure_judge):
     upload(client, auth, "krebs.pdf", pdf_with_figure())
     stub_generation.answer = "The cycle regenerates oxaloacetate [S1].\n[IMG1]\n[IMG5]"
     body = ask(client, auth, "How does the Krebs cycle release energy?")
-    assert "[IMG1: Figure 1: The Krebs cycle]" in stub_generation.calls[0]["context"]
+    context = stub_generation.calls[0]["context"]
+    assert "[IMG1] File: krebs.pdf; page/slide: 1" in context
+    assert "Caption: Figure 1: The Krebs cycle" in context
+    [check] = figure_judge.calls                                # one candidate, judged once
+    assert "Original caption: Figure 1: The Krebs cycle" in check["figure"]
+    assert "acetyl-CoA" in check["figure"]                      # nearby text helps the judge
     assert body["answer"] == "The cycle regenerates oxaloacetate [S1].\n[IMG1]"
     [image] = body["images"]
     assert image["placed"] is True and image["page"] == 1 and image["filename"] == "krebs.pdf"
@@ -310,10 +451,100 @@ def test_answers_without_figures_keep_the_old_response_shape(client, auth, stub_
     assert "images" not in body
 
 
-def test_unplaced_figures_are_still_listed(client, auth, stub_generation):
+def test_unplaced_figures_are_not_returned(client, auth, stub_generation, figure_judge):
     upload(client, auth, "krebs.pdf", pdf_with_figure())
     body = ask(client, auth, "How does the Krebs cycle release energy?")
-    assert [image["placed"] for image in body["images"]] == [False]
+    assert "[IMG1" in stub_generation.calls[0]["context"]       # offered, but the answer did not place it
+    assert "images" not in body
+
+
+def test_figures_judged_irrelevant_are_never_offered(client, auth, stub_generation, figure_judge):
+    upload(client, auth, "krebs.pdf", pdf_with_figure())
+    figure_judge.default = {"relevant": False, "relationship": "unrelated", "reason": "x",
+                            "confidence": 0.9}
+    stub_generation.answer = "Answer [S1].\n[IMG1]"
+    body = ask(client, auth, "How does the Krebs cycle release energy?")
+    assert "[IMG" not in stub_generation.calls[0]["context"]
+    assert "images" not in body and "[IMG1]" not in body["answer"]
+
+
+def test_a_failed_figure_check_shows_no_figures(client, auth, stub_generation, figure_judge):
+    upload(client, auth, "krebs.pdf", pdf_with_figure())
+    figure_judge.error = TimeoutError()
+    stub_generation.answer = "Answer [S1].\n[IMG1]"
+    body = ask(client, auth, "How does the Krebs cycle release energy?")
+    assert body["answer"] == "Answer [S1]."                    # the answer itself still works
+    assert "images" not in body
+
+
+def test_uncaptioned_figures_without_a_vision_model_are_never_offered(client, auth, stub_generation,
+                                                                     figure_judge):
+    # Without an analysis or a genuine caption a figure stays pending
+    # (image_descriptions.decide_retention): never judged, never shown.
+    upload(client, auth, "krebs.pdf", pdf_with_figure(caption="Plain text after the image."))
+    figure_judge.default = {"relevant": True, "relationship": "direct_illustration", "reason": "x",
+                            "confidence": 0.9}
+    stub_generation.answer = "Answer [S1].\n[IMG1]"
+    body = ask(client, auth, "How does the Krebs cycle release energy?")
+    assert figure_judge.calls == []
+    assert "[IMG" not in stub_generation.calls[0]["context"] and "images" not in body
+
+
+def test_captioned_figures_with_an_uncertain_verdict_are_rejected(client, auth, stub_generation,
+                                                                  figure_judge):
+    upload(client, auth, "krebs.pdf", pdf_with_figure())
+    figure_judge.default = {"relevant": True, "relationship": "uncertain", "reason": "x",
+                            "confidence": 0.9}
+    stub_generation.answer = "Answer [S1].\n[IMG1]"
+    body = ask(client, auth, "How does the Krebs cycle release energy?")
+    [check] = figure_judge.calls                    # judged from its caption and page text
+    assert "acetyl-CoA" in check["figure"]
+    assert "[IMG" not in stub_generation.calls[0]["context"] and "images" not in body
+
+
+@pytest.mark.parametrize("verdict, approved", [
+    ({"relevant": True, "relationship": "direct_illustration", "confidence": 0.9}, True),
+    ({"relevant": True, "relationship": "supporting_evidence", "confidence": 0.75}, True),
+    ({"relevant": True, "relationship": "supporting_evidence", "confidence": 0.5}, False),
+    ({"relevant": True, "relationship": "contextual", "confidence": 1.0}, False),
+    ({"relevant": False, "relationship": "direct_illustration", "confidence": 1.0}, False),
+    ({"relevant": True, "relationship": "uncertain", "confidence": 1.0}, False),
+])
+def test_only_confident_illustrations_or_evidence_are_approved(verdict, approved):
+    from app.services.figure_relevance import FigureJudgement, approved as is_approved
+
+    assert is_approved(FigureJudgement(**verdict), 0.7) is approved
+
+
+def test_figure_check_off_shows_no_figures(client, auth, configure, stub_generation, figure_judge):
+    configure(RAG_FIGURE_CHECK="false")
+    upload(client, auth, "krebs.pdf", pdf_with_figure())
+    stub_generation.answer = "Answer [S1].\n[IMG1]"
+    body = ask(client, auth, "How does the Krebs cycle release energy?")
+    assert figure_judge.calls == [] and "images" not in body
+
+
+def test_approved_figures_are_capped_direct_first(monkeypatch):
+    import asyncio
+
+    from app.services import figure_relevance
+
+    candidates = [{"image_id": f"{i}" * 32, "document_id": "d", "filename": "d.pdf",
+                   "entry": {"image_id": f"{i}" * 32, "page": i, "caption": f"c{i}"},
+                   "sources": ["page"], "score": None, "distance": None} for i in range(1, 5)]
+    verdicts = {"1" * 32: ("supporting_evidence", 0.95), "2" * 32: ("contextual", 0.99),
+                "3" * 32: ("direct_illustration", 0.8), "4" * 32: ("supporting_evidence", 0.9)}
+    monkeypatch.setattr(figure_relevance, "gather_candidates", lambda *args: candidates)
+
+    async def fake_judge(question, candidate, *args):
+        relationship, confidence = verdicts[candidate["image_id"]]
+        return figure_relevance.FigureJudgement(relevant=relationship != "contextual",
+                                                relationship=relationship, confidence=confidence), "text", 1
+    monkeypatch.setattr(figure_relevance, "judge", fake_judge)
+    images, calls = asyncio.run(figure_relevance.select_figures("q", ["q"], [], 1, True, "openai", "m", None))
+    assert calls == 4
+    assert [(i["marker"], i["caption"], i["relationship"]) for i in images] == [
+        ("IMG1", "c3", "direct_illustration"), ("IMG2", "c1", "supporting_evidence")]
 
 
 # --------------------------------------------------------------------------- caption text, reminder, selection
@@ -343,29 +574,9 @@ def test_figure_reminder_is_added_only_when_the_context_has_figures():
     from app.prompt_router import route_message
 
     route = route_message("explain rivets")
-    with_figures = build_prompt_bundle(route, context="[S1] text\n[IMG1: Figure 7.5 rivet]\nmore")
+    with_figures = build_prompt_bundle(route, context="[S1] text\n\nFigures:\n[IMG1] File: a.pdf")
     plain = build_prompt_bundle(route, context="[S1] text only")
     user = with_figures["messages"][1]["content"]
     assert "## Figures" in user and "## Figures" not in plain["messages"][1]["content"]
     assert "at most 2 figures" in user
     assert user.rstrip().endswith("## Explanation")        # the closing cue stays last
-
-
-def test_selection_prefers_matching_captions_and_caps_each_passage(monkeypatch):
-    manifests = {
-        "a": [{"image_id": f"a{i}" * 16, "anchor": 1, "caption": f"Figure 7.{i} peel rivet", "page": 1}
-              for i in range(4)],
-        "b": [{"image_id": "b0" * 16, "anchor": 5, "caption": "Figure 7.5 POP blind rivet open type",
-               "page": 4}],
-    }
-    monkeypatch.setattr(images_service, "_manifest", lambda course, doc: manifests[doc])
-    passages = [
-        {"text": "x", "metadata": {"document_id": "a"}, "chunk_range": (1, 1), "chunk_ends": {1: 1}},
-        {"text": "y", "metadata": {"document_id": "b"}, "chunk_range": (5, 5), "chunk_ends": {5: 1}},
-    ]
-    images = images_service.attach_images(passages, 1, limit=3, question="Explain POP blind rivet types")
-    captions = [i["caption"] for i in images]
-    assert "Figure 7.5 POP blind rivet open type" in captions     # best match always kept
-    assert sum(c.endswith("peel rivet") for c in captions) == 2   # at most 2 from one passage
-    assert [i["marker"] for i in images] == ["IMG1", "IMG2", "IMG3"]
-    assert [i["passage"] for i in images] == sorted(i["passage"] for i in images)  # reading order

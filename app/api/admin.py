@@ -11,6 +11,14 @@ charge. ``embedding_reuse_chat_api_key`` makes embeddings use the chat key
 embedding providers. Changing the embedding identity (provider, resolved model,
 Gemini dimensions) returns ``reindex_required: true``; Moodle then queues a
 reindex. Keys and the reuse flag are not part of the identity.
+
+``vision_provider``/``vision_model`` select the model that describes document
+images at indexing time (blank = off). ``vision_enabled=false`` means off whatever
+provider or model arrives. Vision uses its own key (``<provider>_vision_api_key``,
+which Moodle resolves, also when it reuses an earlier key), else the chat key of its
+provider. A provider/model change reports ``vision_changed`` but not
+``reindex_required``: vectors stay compatible, and documents pick up descriptions
+when they are next reindexed. A vision key change is not a vision change.
 """
 import json
 import os
@@ -38,6 +46,8 @@ _KEY_FIELDS = (
     ("gemini_image_api_key", "clear_gemini_image_api_key", "image_provider_api_keys", "gemini"),
     ("openai_embedding_api_key", "clear_openai_embedding_api_key", "embedding_provider_api_keys", "openai"),
     ("gemini_embedding_api_key", "clear_gemini_embedding_api_key", "embedding_provider_api_keys", "gemini"),
+    ("openai_vision_api_key", "clear_openai_vision_api_key", "vision_provider_api_keys", "openai"),
+    ("gemini_vision_api_key", "clear_gemini_vision_api_key", "vision_provider_api_keys", "gemini"),
 )
 _KEY_SECTIONS = tuple(dict.fromkeys(section for _, _, section, _ in _KEY_FIELDS))
 
@@ -61,8 +71,18 @@ class _ProviderSelection(BaseModel):
     gemini_embedding_api_key: str | None = None
     # Use the chat key for the embedding provider (counterpart of reuse_chat_api_key).
     embedding_reuse_chat_api_key: bool = False
+    # Vision model that describes document images at indexing time; "" = off.
+    # Older Moodle clients omit all vision fields (vision then uses the chat key).
+    vision_provider: Literal["", "openai", "gemini", "ollama"] = ""
+    vision_model: str = Field(default="", max_length=160)
+    # False = off even if a provider/model arrives (stored as blank; not stored itself).
+    vision_enabled: bool = True
+    # Informational only: Moodle already resolved which key to send. Never changes behaviour.
+    vision_reuse_api_key: bool = False
+    openai_vision_api_key: str | None = None
+    gemini_vision_api_key: str | None = None
 
-    @field_validator("llm_model", "image_model", "embedding_model")
+    @field_validator("llm_model", "image_model", "embedding_model", "vision_model")
     @classmethod
     def strip_model(cls, value: str) -> str:
         """Trim surrounding whitespace from model names."""
@@ -72,6 +92,7 @@ class _ProviderSelection(BaseModel):
         "openai_api_key", "gemini_api_key",
         "openai_image_api_key", "gemini_image_api_key",
         "openai_embedding_api_key", "gemini_embedding_api_key",
+        "openai_vision_api_key", "gemini_vision_api_key",
     )
     @classmethod
     def validate_provider_key(cls, value: str | None) -> str | None:
@@ -89,6 +110,8 @@ class RuntimeConfigRequest(_ProviderSelection):
     clear_gemini_image_api_key: bool = False
     clear_openai_embedding_api_key: bool = False
     clear_gemini_embedding_api_key: bool = False
+    clear_openai_vision_api_key: bool = False
+    clear_gemini_vision_api_key: bool = False
 
 
 class ConfigurationTestRequest(_ProviderSelection):
@@ -125,7 +148,17 @@ def _key_status(settings: Settings) -> dict[str, bool]:
         "gemini_image_api_key_configured": bool(settings.image_gemini_api_key),
         "openai_embedding_api_key_configured": bool(settings.embedding_openai_api_key),
         "gemini_embedding_api_key_configured": bool(settings.embedding_gemini_api_key),
+        "openai_vision_api_key_configured": bool(settings.vision_openai_api_key),
+        "gemini_vision_api_key_configured": bool(settings.vision_gemini_api_key),
     }
+
+
+def _vision_selection(request: _ProviderSelection) -> tuple[str, str]:
+    """``(provider, model)`` to store or test: blank when ``vision_enabled`` is false,
+    or when only one of the two was sent."""
+    if not request.vision_enabled or not request.vision_provider or not request.vision_model:
+        return "", ""
+    return request.vision_provider, request.vision_model
 
 
 def _embedding_source(runtime_data: dict[str, Any]) -> Literal["moodle", "env"]:
@@ -171,6 +204,8 @@ _TEST_KEY_OVERRIDES = {
     "gemini_image_api_key": "image_gemini_api_key",
     "openai_embedding_api_key": "embedding_openai_api_key",
     "gemini_embedding_api_key": "embedding_gemini_api_key",
+    "openai_vision_api_key": "vision_openai_api_key",
+    "gemini_vision_api_key": "vision_gemini_api_key",
 }
 
 
@@ -187,12 +222,15 @@ async def test_configuration(request: ConfigurationTestRequest):
     values are never returned. 422 for invalid input.
     """
     _validate_key_lengths(request)
+    vision_provider, vision_model = _vision_selection(request)
     overrides: dict[str, Any] = {
         "llm_provider": request.llm_provider,
         "llm_model": request.llm_model,
         "image_provider": request.image_provider,
         "image_model": request.image_model,
         "reuse_chat_api_key": request.reuse_chat_api_key,
+        "vision_provider": vision_provider,
+        "vision_model": vision_model,
     }
     if request.embedding_provider:
         overrides["embedding_provider"] = request.embedding_provider
@@ -237,6 +275,8 @@ def read_config():
         "resolved_embedding_model": settings.resolved_embedding_model,
         "gemini_embed_dimensions": settings.gemini_embed_dimensions,
         "embedding_source": _embedding_source(_read_runtime_file()),
+        "vision_provider": settings.vision_provider,
+        "vision_model": settings.vision_model,
         # "off" means off-topic questions are not filtered for this embedding model
         # (uncalibrated); see CALIBRATED_MAX_DISTANCE and eval/calibrate_threshold.py.
         "relevance_filter": settings.relevance_filter_status,
@@ -260,12 +300,16 @@ def update_config(request: RuntimeConfigRequest):
     invalid input, 503 if the encryption key is missing, 500 if the file cannot
     be written.
     """
+    # Off when vision_enabled is false, or a provider without a model (or the reverse).
+    vision_provider, vision_model = _vision_selection(request)
     values = {
         "llm_provider": request.llm_provider,
         "llm_model": request.llm_model,
         "image_provider": request.image_provider,
         "image_model": request.image_model,
         "reuse_chat_api_key": request.reuse_chat_api_key,
+        "vision_provider": vision_provider,
+        "vision_model": vision_model,
     }
     # With .env in charge of embeddings there is no Moodle selection to reuse for.
     embedding_reuse = bool(request.embedding_provider) and request.embedding_reuse_chat_api_key
@@ -291,7 +335,9 @@ def update_config(request: RuntimeConfigRequest):
         with _config_lock:
             RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
             current_data = _read_runtime_file()
-            identity_before = get_settings().embedding_identity
+            before = get_settings()
+            identity_before = before.embedding_identity
+            vision_before = (before.vision_provider, before.vision_model)
             stored = {}
             for section in _KEY_SECTIONS:
                 section_data = current_data.get(section, {})
@@ -309,6 +355,7 @@ def update_config(request: RuntimeConfigRequest):
             _write_runtime_file(values)
             settings = reload_settings()
             embedding_changed = settings.embedding_identity != identity_before
+            vision_changed = (settings.vision_provider, settings.vision_model) != vision_before
 
         return {
             "status": "updated",
@@ -320,9 +367,14 @@ def update_config(request: RuntimeConfigRequest):
             "embedding_reuse_chat_api_key": settings.embedding_reuse_chat_api_key,
             "embedding_provider": settings.embedding_provider,
             "embedding_model": settings.resolved_embedding_model,
+            "vision_provider": settings.vision_provider,
+            "vision_model": settings.vision_model,
             "llm_changed": True,
             "embedding_changed": embedding_changed,
             "reindex_required": embedding_changed,
+            # Existing vectors stay valid; documents get (new) image descriptions
+            # only when reindexed, which Moodle may offer but need not force.
+            "vision_changed": vision_changed,
             **_key_status(settings),
             "note": (
                 "Chat, image and embedding providers, models, and credentials are applied "

@@ -114,6 +114,7 @@ def test_all_checks_pass(client, auth, chat_models, image_api):
         "fallback_model": {"status": "pass", "message": "Ollama fallback model is responding."},
         "image_generation": {"status": "pass", "message": "Image generation is working."},
         "embedding": {"status": "skipped", "message": "Embedding check not requested."},
+        "vision": {"status": "skipped", "message": "No vision model is configured."},
     }
     calls = {(c["provider"], c["model"]) for c in chat_models["built"]}
     assert calls == {("openai", "gpt-test"), ("ollama", "llama-test")}

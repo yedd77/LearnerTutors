@@ -13,7 +13,7 @@ from app.prompt_builder import _fill, _read_prompt
 from app.prompt_registry import PROMPT_DIR
 from app.rag_graph.context import RagContext
 from app.rag_graph.state import RagState
-from app.services import document_images, llm_provider, retrieval, vector_store
+from app.services import api_usage, document_images, figure_relevance, llm_provider, retrieval, vector_store
 from app.services import exam_blueprint as blueprints
 from app.services import exam_paper as exams
 from app.services import flashcards as decks
@@ -232,7 +232,7 @@ async def retrieve(state: RagState, runtime: Runtime[RagContext]) -> dict:
     loop = asyncio.get_running_loop()
     matches = await loop.run_in_executor(
         retrieval.get_retrieval_executor(),
-        vector_store.hybrid_search,
+        api_usage.bind(vector_store.hybrid_search),   # keeps the request's usage tracker
         queries,                        # the only model-influenced argument
         ctx.course_id,
         ctx.include_course_documents,
@@ -572,17 +572,23 @@ async def exam_paper(state: RagState, runtime: Runtime[RagContext]) -> dict:
 
 
 async def generate(state: RagState, runtime: Runtime[RagContext]) -> dict:
-    """Build the [S1..Sn] context (with [IMGn] figure markers) and sources, then generate the answer.
+    """Build the [S1..Sn] context and sources, add approved figures, then generate the answer.
 
-    Document images anchored at the passages are offered to the model as
-    ``[IMGn: caption]``; afterwards only supplied markers are kept in the answer.
+    Figure candidates (image search and the passages' own pages) are judged one
+    by one against the question (figure_relevance); only approved ones are
+    listed to the model in a "Figures" section as ``[IMGn]`` with what they
+    show. Afterwards only figures the answer actually places are kept, so an
+    answer never comes with figures the model did not choose.
     """
     ctx = runtime.context
     started = time.perf_counter()
-    loop = asyncio.get_running_loop()
-    images = await loop.run_in_executor(retrieval.get_retrieval_executor(),
-                                        document_images.attach_images, state["matches"], ctx.course_id,
-                                        document_images.MAX_PER_ANSWER, state["question"])
+    queries = list(dict.fromkeys([state["question"], *(state.get("search_queries") or [])]))
+    images, figure_calls = await figure_relevance.select_figures(
+        state["question"], queries, state["matches"], ctx.course_id, ctx.include_course_documents,
+        ctx.provider, ctx.model, ctx.fallback, request_id=ctx.request_id, user_id=ctx.user_id,
+        session_id=ctx.session_id)
+    chat_logger.info("chat.figures.checked id=%s approved=%s judge_calls=%s", ctx.request_id,
+                     len(images), figure_calls)
     context, sources = retrieval.build_context_and_sources(state["matches"], images)
     history = state.get("history", [])
     chat_logger.info(
@@ -593,10 +599,11 @@ async def generate(state: RagState, runtime: Runtime[RagContext]) -> dict:
     started = time.perf_counter()
     chat_logger.info("chat.llm.start id=%s provider=%s model=%s", ctx.request_id, ctx.provider, ctx.model)
     # Generation always uses the original question (route.question), never the search query.
-    answer = await llm_provider.generate_answer_async(
-        route=state["route"], context=context, history=history,
-        provider=ctx.provider, model=ctx.model, fallback=ctx.fallback,
-    )
+    with api_usage.operation("answer_generation"):
+        answer = await llm_provider.generate_answer_async(
+            route=state["route"], context=context, history=history,
+            provider=ctx.provider, model=ctx.model, fallback=ctx.fallback,
+        )
     marker_stats: dict = {}
     answer, images = document_images.resolve_markers(answer, images, stats=marker_stats)
     chat_logger.info("chat.llm.finish id=%s answer_chars=%s images=%s placed=%s duration_ms=%.2f",
@@ -606,8 +613,10 @@ async def generate(state: RagState, runtime: Runtime[RagContext]) -> dict:
         # Counts only: the model placed more figures than the answer may show.
         chat_logger.info("chat.figures.over_limit id=%s dropped=%s limit=%s", ctx.request_id,
                          marker_stats["over_limit"], document_images.MAX_PLACED_PER_ANSWER)
+    # Only figures the answer shows are returned; unplaced ones are never displayed.
+    images = [image for image in images if image["placed"]]
     return {"answer": answer, "context": context, "sources": sources, "images": images,
-            "outcome": "answered", "llm_calls": 1}
+            "outcome": "answered", "llm_calls": 1 + figure_calls}
 
 
 async def validate(state: RagState, runtime: Runtime[RagContext]) -> dict:

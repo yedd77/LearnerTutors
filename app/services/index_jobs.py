@@ -191,6 +191,14 @@ def check(job_id: str) -> None:
         raise IndexCancelled()
 
 
+def active_runs(document_id: str) -> list[dict]:
+    """Copies of the document's queued or processing runs (any course)."""
+    with _lock:
+        return [dict(r) for r in _jobs.values()
+                if r["document_id"] == str(document_id) and r["status"] in ACTIVE_STATUSES
+                and r["job_id"] in _cancel and not _cancel[r["job_id"]].is_set()]
+
+
 def cancel_document(document_id: str, course_id: int) -> int:
     """Cancel every active run of a document in this course; return how many."""
     cancelled = 0

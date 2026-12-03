@@ -8,3 +8,5 @@ eval/output/
 eval/cache/
 eval/results
 eval/test_docs/
+docs/
+temp/

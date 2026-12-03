@@ -1,5 +1,6 @@
 """Retrieval helpers shared by the chat endpoint and the RAG graph."""
 from collections import Counter
+import re
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -133,25 +134,60 @@ def document_passages(matches: list[dict], course_id: int, max_chars: int) -> li
     return passages
 
 
-def _with_image_markers(text: str, images: list[dict]) -> str:
-    """Insert ``[IMGn: caption]`` lines where the images sit in a passage."""
-    for image in sorted(images, key=lambda item: item["offset"], reverse=True):
-        offset = max(0, min(image["offset"], len(text)))
-        text = f"{text[:offset].rstrip()}\n[{image['marker']}: {image['caption']}]\n{text[offset:].lstrip()}"
-    return text.strip()
+def _clean_line(text: str | None, limit: int) -> str:
+    """Document-derived text on one line, without square brackets (they look like markers)."""
+    text = " ".join(re.sub(r"[\[\]]+", " ", text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " ..."
+
+
+def figures_block(images: list[dict]) -> str:
+    """The "Figures" section listing approved figures: marker, place, caption and what it shows."""
+    if not images:
+        return ""
+    lines = ["Figures (checked as relevant to this question; placing them is optional). "
+             "To show one, write its marker exactly as listed, e.g. [IMG1], alone on its own line; "
+             "do not cite it as \"Fig. N\" and do not copy this list into your answer:"]
+    for image in images:
+        place = [f"File: {image.get('filename') or 'Unknown'}",
+                 f"page/slide: {image.get('page') or 'not available'}"]
+        if image.get("heading"):
+            place.append(f"section: {_clean_line(image['heading'], 200)}")
+        lines.append(f"[{image['marker']}] " + "; ".join(place))
+        if image.get("passage"):
+            lines.append(f"Belongs with: [S{image['passage']}] (place it right after the part "
+                         "of your answer that explains that passage)")
+        original = image.get("original_caption")
+        generated = image.get("generated_caption")
+        if "original_caption" not in image:           # older callers: one caption field
+            caption = image.get("caption")
+            if caption and caption != image.get("description") and not _GENERIC_LABEL.match(caption):
+                original = caption
+        if original:
+            lines.append(f"Caption: {_clean_line(original, 300)}")
+        if generated and generated != original:
+            lines.append(f"Summary: {_clean_line(generated, 300)}")
+        if image.get("description"):
+            lines.append(f"Shows: {_clean_line(image['description'], 1500)}")
+        if image.get("visible_text"):
+            lines.append(f"Text in the figure: {_clean_line(image['visible_text'], 500)}")
+        if image.get("reason"):
+            lines.append(f"Why it helps: {_clean_line(image['reason'], 300)}")
+    return "\n".join(lines)
+
+
+# document_images.label() fallback for a figure with no caption and no description.
+_GENERIC_LABEL = re.compile(r"^image(?: on page \d+)?$")
 
 
 def build_context_and_sources(matches: list[dict],
                               images: list[dict] | None = None) -> tuple[str, list[SourceItem]]:
     """Number passages [S1..Sn] and group them into one source per document page.
 
-    ``images`` (from document_images.attach_images) are shown inside their
-    passage as ``[IMGn: caption]`` so the model can place them in the answer.
+    ``images`` (approved by figure_relevance) are listed after the passages in
+    a separate "Figures" section as ``[IMGn]`` with what they show, so the
+    model can place them in the answer. Passage text is never changed.
     """
     passages, sources, source_indexes = [], [], {}
-    by_passage: dict[int, list[dict]] = {}
-    for image in images or []:
-        by_passage.setdefault(image["passage"], []).append(image)
     for i, match in enumerate(matches, 1):
         metadata = match["metadata"]
         page = metadata.get("page", -1)
@@ -162,7 +198,7 @@ def build_context_and_sources(matches: list[dict],
             f"[S{i}] File: {metadata.get('filename', 'Unknown')}; "
             f"page/slide: {page or 'not available'}"
             + (f"; section: {heading}" if heading else "")
-            + f"\n{_with_image_markers(match['text'], by_passage.get(i - 1, []))}"
+            + f"\n{match['text'].strip()}"
         )
         key = (document_id, page)
         source_index = source_indexes.get(key)
@@ -180,4 +216,5 @@ def build_context_and_sources(matches: list[dict],
             source_indexes[key] = len(sources) - 1
         else:
             sources[source_index].markers.append(f"S{i}")
-    return "\n\n".join(passages), sources
+    block = figures_block(images or [])
+    return "\n\n".join(passages + ([block] if block else [])), sources
