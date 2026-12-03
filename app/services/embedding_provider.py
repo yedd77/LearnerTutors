@@ -13,6 +13,7 @@ import time
 
 import requests
 from app.config import Settings, get_settings
+from app.services import api_usage
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,24 @@ def embedding_api_key(provider: str, settings: Settings) -> str:
     return embedding_key or chat_key
 
 
+def _post(provider: str, model: str, url: str, usage_key: str | None = None, **kwargs):
+    """One embeddings HTTP request, recorded once (failed ones too) for the usage report."""
+    try:
+        response = requests.post(url, **kwargs)
+        response.raise_for_status()
+    except BaseException:
+        api_usage.record_request(provider, model, ok=False, operation_name="embedding")
+        raise
+    tokens = None
+    if usage_key:
+        try:
+            tokens = (int(response.json()["usage"][usage_key]), 0)
+        except Exception:
+            tokens = None                      # the response did not report usage
+    api_usage.record_request(provider, model, usage=tokens, operation_name="embedding")
+    return response
+
+
 def _embed_openai(texts: list[str], model: str, settings: Settings) -> list[list[float]]:
     """Embed with the OpenAI-compatible ``/embeddings`` endpoint, preserving input order."""
     api_key = embedding_api_key("openai", settings)
@@ -88,13 +107,12 @@ def _embed_openai(texts: list[str], model: str, settings: Settings) -> list[list
         raise EmbeddingError("No OpenAI API key is configured for embeddings.")
     vectors: list[list[float]] = []
     for batch in _batches(texts, _OPENAI_BATCH):
-        response = requests.post(
-            f"{settings.openai_base_url.rstrip('/')}/embeddings",
+        response = _post(
+            "openai", model, f"{settings.openai_base_url.rstrip('/')}/embeddings", "prompt_tokens",
             headers={"Authorization": f"Bearer {api_key}"},
             json={"model": model, "input": batch},
             timeout=settings.openai_timeout_seconds,
         )
-        response.raise_for_status()
         rows = sorted(response.json()["data"], key=lambda row: row["index"])
         vectors.extend(_check_count([row["embedding"] for row in rows], batch, "OpenAI"))
     return vectors
@@ -108,12 +126,11 @@ def _embed_ollama(texts: list[str], model: str, settings: Settings,
         texts = [prefix + text for text in texts]
     vectors: list[list[float]] = []
     for batch in _batches(texts, _OLLAMA_BATCH):
-        response = requests.post(
-            f"{settings.ollama_base_url.rstrip('/')}/api/embed",
+        response = _post(
+            "ollama", model, f"{settings.ollama_base_url.rstrip('/')}/api/embed",
             json={"model": model, "input": batch},
             timeout=settings.ollama_timeout_seconds,
         )
-        response.raise_for_status()
         vectors.extend(_check_count(response.json().get("embeddings", []), batch, "Ollama"))
     return vectors
 
@@ -134,7 +151,10 @@ def _embed_gemini(texts: list[str], model: str, settings: Settings,
     )
     vectors: list[list[float]] = []
     for batch in _batches(texts, _GEMINI_BATCH):
-        result = client.models.embed_content(model=model.removeprefix("models/"), contents=batch, config=config)
+        with api_usage.operation("embedding"):
+            result = api_usage.counted("gemini", model, lambda: client.models.embed_content(
+                model=model.removeprefix("models/"), contents=batch, config=config),
+                usage=lambda _: None)         # the embedding response reports no token usage here
         vectors.extend(_check_count([item.values for item in (result.embeddings or [])], batch, "Gemini"))
     return vectors
 

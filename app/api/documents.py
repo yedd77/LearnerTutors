@@ -15,11 +15,17 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from app.config import get_settings
 from app.schemas import DeleteResponse, ExamBlueprintSummary, IndexJobResponse, IndexResponse
 from app.security import RequireApiKey
-from app.services import document_images
+from app.api import document_images as images_api
+from app.services import api_usage, document_images, figure_recovery, image_descriptions
 from app.services import exam_blueprint as blueprints
 from app.services import index_jobs
 from app.services.chunker import chunk_sections
-from app.services.document_parser import SUPPORTED_EXTENSIONS, DocumentParseError, extract_sections
+from app.services.document_parser import (
+    SUPPORTED_EXTENSIONS,
+    DocumentParseError,
+    extract_document,
+    extract_sections,
+)
 from app.services.suggestion_generator import (
     generate_document_suggestions,
     generate_one_document_suggestion,
@@ -28,8 +34,10 @@ from app.services.llm_provider import ProviderError
 from app.services.vector_store import (
     DocumentCourseConflictError,
     delete_document,
+    delete_image_records,
     document_course,
     index_document,
+    index_image_records,
     set_document_retrieval,
 )
 
@@ -201,13 +209,19 @@ def index_job_status(job_id: str, course_id: Annotated[int, Query(gt=0)]):
 def _background_index(job_id: str, document_id: str, course_id: int, owner_id: int, filename: str,
                       content: bytes, retrieval_enabled: bool, generate_suggestions: bool,
                       role: str) -> None:
-    """Run one queued job and record its outcome. Never raises."""
+    """Run one queued job and record its outcome. Never raises.
+
+    The job is ready as soon as the text is searchable. Describing the figures
+    (the slow vision requests) continues afterwards as an image-refresh job, so
+    students can use the document before it finishes.
+    """
     started = time.perf_counter()
+    ready = False
     try:
         index_jobs.check(job_id)
         index_jobs.update(job_id, status=index_jobs.PROCESSING, stage="starting", progress=5)
         result = _run_index(job_id, document_id, course_id, owner_id, filename, content,
-                            retrieval_enabled, generate_suggestions, role, started)
+                            retrieval_enabled, generate_suggestions, role, started, defer_images=True)
     except index_jobs.IndexCancelled:
         logger.info("document.index_job.cancelled job=%s document=%s", job_id, document_id)
         index_jobs.update(job_id, status=index_jobs.CANCELLED, stage="cancelled",
@@ -225,14 +239,154 @@ def _background_index(job_id: str, document_id: str, course_id: int, owner_id: i
     else:
         index_jobs.update(job_id, status=index_jobs.READY, stage="done", progress=100,
                           result=result.model_dump(mode="json"))
+        ready = True
     finally:
         index_jobs.finish(job_id)
+    if ready and role != blueprints.PAST_EXAM_ROLE:
+        _queue_deferred_analysis(document_id, course_id)
+
+
+def _queue_deferred_analysis(document_id: str, course_id: int) -> None:
+    """Queue the image refresh that describes the figures left pending by a text-first index.
+
+    Nothing is queued without a vision model or without pending figures. If the queue is
+    full the figures stay pending (never searched); ``POST /document-images/refresh`` retries.
+    """
+    try:
+        selection = image_descriptions.vision_selection()
+        data = document_images.read_manifest(course_id, document_id)
+        if selection is None or not data or not any(
+                entry.get("vision_status") == "pending" for entry in data.get("images", [])):
+            return
+        marker = "image-refresh:" + image_descriptions.vision_id(selection)
+        record, created = index_jobs.create(document_id, course_id, "images", marker, background=True)
+        if created:
+            index_jobs.submit(record["job_id"], lambda: images_api._background_refresh(
+                record["job_id"], course_id, document_id))
+        logger.info("document.index_job.images_queued document=%s job=%s created=%s",
+                    document_id, record["job_id"], created)
+    except index_jobs.JobQueueFull:
+        logger.warning("document.index_job.images_not_queued document=%s reason=queue_full", document_id)
+    except Exception:
+        logger.exception("document.index_job.images_queue_error document=%s", document_id)
+
+
+def _prepare_images(job_id: str, document_id: str, course_id: int, filename: str, content: bytes,
+                    sections: list[dict], chunks: list[dict], skipped: list[dict],
+                    stage, analyse: bool = True) -> document_images.StagedImages | None:
+    """Recover figures, filter/stage the document's images and analyse them. Never raises
+    (except IndexCancelled); returns None when the images could not be staged.
+
+    ``chunks`` gets the anchors of recovered figures (its text is unchanged).
+    ``analyse=False`` (text-first indexing) only reuses earlier analyses; the other figures
+    stay pending for the image-refresh job that follows. Figure recovery still runs here,
+    because the refresh job can only work on figures that are already stored.
+    """
+    should_stop = index_jobs.stopper(job_id)
+    recovery: dict[str, int] = {}
+    if image_descriptions.vision_selection() is not None:
+        try:
+            stage("finding figures", 12)
+            recovery = figure_recovery.recover_figures(filename, content, sections, skipped, should_stop)
+            if recovery.get("added"):
+                chunks[:] = chunk_sections(sections)          # same text, new image anchors
+        except Exception:
+            logger.exception("document.figure_recovery.error document=%s", document_id)
+    index_jobs.check(job_id)
+    try:
+        staged = document_images.stage_images(course_id, document_id, sections, chunks, skipped)
+    except Exception:
+        logger.exception("document.images.stage_error document=%s", document_id)
+        return None
+    # The pictures' bytes are on disk now; drop them from memory.
+    for section in sections:
+        for image in section.get("images") or []:
+            image.pop("data", None)
+    staged.metrics.update({f"recovery_pages_{k}": v for k, v in recovery.items() if k != "added"})
+    if staged.entries:
+        stage("describing" if analyse else "preparing images", 15)
+        try:
+            stats = image_descriptions.analyse_entries(
+                document_id, staged.entries, staged.png,
+                previous=image_descriptions.previous_analyses(course_id, document_id),
+                should_stop=should_stop,
+                shared=document_images.course_analyses(course_id, document_id),
+                analyse=analyse)
+            staged.metrics.update({"vision_sent": stats["sent"], "descriptions_reused": stats["reused"],
+                                   "descriptions_reused_other_document": stats["reused_other_document"],
+                                   "vision_failed": stats["failed"], "vision_pending": stats["pending"],
+                                   "vision_calls": stats["calls"], "context_expanded": stats["expanded"],
+                                   "retained": stats["retained"], "discarded": stats["discarded"],
+                                   "retention_pending": stats["retention_pending"],
+                                   "retention_failed": stats["retention_failed"]})
+        except Exception:
+            logger.exception("document.image_analysis.failed document=%s", document_id)
+    for entry in staged.entries:
+        logger.info("document.image document=%s image=%s page=%s method=%s size=%sx%s vision=%s "
+                    "classification=%s", document_id, entry["image_id"], entry.get("page"),
+                    entry.get("method"), entry.get("width"), entry.get("height"),
+                    entry.get("vision_status"), entry.get("classification", "-"))
+    for skip in staged.skipped:
+        logger.info("document.image.skipped document=%s page=%s method=%s reason=%s count=%s", document_id,
+                    skip.get("page"), skip.get("method"), skip.get("reason"), skip.get("count", 1))
+    logger.info("document.images.metrics document=%s %s", document_id,
+                " ".join(f"{k}={v}" for k, v in sorted(staged.metrics.items())))
+    metrics = staged.metrics
+    api_usage.set_extra(
+        images_discovered=metrics.get("discovered", 0), images_processed=metrics.get("vision_sent", 0),
+        images_retained=metrics.get("retained", 0), images_discarded=metrics.get("discarded", 0),
+        images_skipped=max(0, metrics.get("discovered", 0) - metrics.get("kept", 0)))
+    return staged
+
+
+def _commit_images(staged: document_images.StagedImages | None, document_id: str, filename: str,
+                   course_id: int, owner_id: int, retrieval_enabled: bool) -> None:
+    """Index the staged images' search records and make them the document's images.
+
+    A failure leaves the document without images (never half of them) and is logged.
+    """
+    if staged is None:
+        _drop_images(course_id, document_id)
+        return
+    try:
+        records = image_descriptions.search_records(staged.entries)
+        indexed = index_image_records(document_id, filename, course_id, owner_id, records,
+                                      retrieval_enabled=retrieval_enabled)
+        stored = document_images.commit_images(staged)
+        logger.info("document.images.finish document=%s images=%s indexed=%s skipped=%s",
+                    document_id, stored, indexed, len(staged.skipped))
+    except Exception:
+        logger.exception("document.images.error document=%s", document_id)
+        _drop_images(course_id, document_id)
+
+
+def _drop_images(course_id: int, document_id: str) -> None:
+    """Remove a document's stored images and image-index records (errors logged)."""
+    document_images.delete_document_images(course_id, document_id)
+    try:
+        delete_image_records(document_id, course_id)
+    except Exception:
+        logger.exception("document.images.delete_records_error document=%s", document_id)
 
 
 def _run_index(job_id: str, document_id: str, course_id: int, owner_id: int, filename: str,
                content: bytes, retrieval_enabled: bool, generate_suggestions: bool, role: str,
-               started: float) -> IndexResponse:
+               started: float, defer_images: bool = False) -> IndexResponse:
+    """``_run_index_impl`` with its API usage counted and logged when it ends (also on failure)."""
+    with api_usage.track("index", document_id, filename) as usage:
+        usage.extra["job_id"] = job_id
+        return _run_index_impl(job_id, document_id, course_id, owner_id, filename, content,
+                               retrieval_enabled, generate_suggestions, role, started, defer_images)
+
+
+def _run_index_impl(job_id: str, document_id: str, course_id: int, owner_id: int, filename: str,
+                    content: bytes, retrieval_enabled: bool, generate_suggestions: bool, role: str,
+                    started: float, defer_images: bool = False) -> IndexResponse:
     """The indexing pipeline shared by the synchronous and background endpoints.
+
+    ``defer_images`` (background jobs): figures are stored and the text is indexed
+    before any vision request; the figures are described afterwards (see
+    ``_queue_deferred_analysis``). The synchronous endpoint analyses them first.
 
     Raises HTTPException for client-visible failures and IndexCancelled when
     the run was cancelled. Stage and progress go to the run's job record.
@@ -249,8 +403,9 @@ def _run_index(job_id: str, document_id: str, course_id: int, owner_id: int, fil
     stage("extracting", 10)
     parse_started = time.perf_counter()
     try:
-        sections = extract_sections(filename, content)
-        chunks = chunk_sections(sections)
+        with api_usage.stage("extract"):
+            sections, skipped_images = extract_document(filename, content)
+            chunks = chunk_sections(sections)
         logger.info(
             "document.parse.finish document=%s sections=%s chunks=%s duration_ms=%.2f",
             document_id, len(sections), len(chunks),
@@ -263,52 +418,61 @@ def _run_index(job_id: str, document_id: str, course_id: int, owner_id: int, fil
     if len(chunks) > s.max_chunks:
         raise HTTPException(413, f"File produces more than {s.max_chunks} chunks.")
 
-    stage("embedding", 25)
-    with index_jobs.document_lock(document_id):
+    # Figures are optional: every failure below is logged and never fails indexing.
+    # They are staged (not yet visible) and analysed before the text is embedded;
+    # the chunk text itself is never changed by them.
+    with api_usage.stage("images_prepare"):
+        staged = _prepare_images(job_id, document_id, course_id, filename, content, sections, chunks,
+                                 skipped_images, stage, analyse=not defer_images)
+    try:
         index_jobs.check(job_id)
-        index_started = time.perf_counter()
-        logger.info("document.vector_index.start document=%s chunks=%s", document_id, len(chunks))
-        try:
-            count = index_document(
-                document_id,
-                filename,
-                course_id,
-                owner_id,
-                chunks,
-                retrieval_enabled=retrieval_enabled,
-                should_stop=index_jobs.stopper(job_id),
-                on_progress=lambda done, total: stage("embedding", 25 + 60 * done // max(1, total)),
+
+        stage("embedding", 25)
+        with index_jobs.document_lock(document_id):
+            index_jobs.check(job_id)
+            index_started = time.perf_counter()
+            logger.info("document.vector_index.start document=%s chunks=%s", document_id, len(chunks))
+            try:
+                with api_usage.stage("text_index"):
+                    count = index_document(
+                        document_id,
+                        filename,
+                        course_id,
+                        owner_id,
+                        chunks,
+                        retrieval_enabled=retrieval_enabled,
+                        should_stop=index_jobs.stopper(job_id),
+                        on_progress=lambda done, total: stage("embedding", 25 + 60 * done // max(1, total)),
+                    )
+            except index_jobs.IndexCancelled:
+                # The cancelled reindex removed the old chunks; remove the old images too.
+                _drop_images(course_id, document_id)
+                raise
+            except DocumentCourseConflictError as exc:
+                logger.warning("document.index.conflict document=%s course=%s error=%s", document_id, course_id, exc)
+                raise HTTPException(409, str(exc)) from exc
+            except Exception as exc:
+                logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
+                # The failed reindex removed the old chunks; remove the old images too.
+                _drop_images(course_id, document_id)
+                # Details (provider response bodies, store errors) are logged above, not returned.
+                raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
+
+            logger.info(
+                "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
+                document_id, count, (time.perf_counter() - index_started) * 1000,
             )
-        except index_jobs.IndexCancelled:
-            # The cancelled reindex removed the old chunks; remove the old images too.
-            document_images.delete_document_images(course_id, document_id)
-            raise
-        except DocumentCourseConflictError as exc:
-            logger.warning("document.index.conflict document=%s course=%s error=%s", document_id, course_id, exc)
-            raise HTTPException(409, str(exc)) from exc
-        except Exception as exc:
-            logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
-            # The failed reindex removed the old chunks; remove the old images too.
-            document_images.delete_document_images(course_id, document_id)
-            # Details (provider response bodies, store errors) are logged above, not returned.
-            raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
+            # The document is course material now; it no longer shapes /exam papers.
+            if blueprints.delete_blueprint(course_id, document_id):
+                logger.info("document.exam_blueprint.removed document=%s reason=role_changed", document_id)
 
-        logger.info(
-            "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
-            document_id, count, (time.perf_counter() - index_started) * 1000,
-        )
-        # The document is course material now; it no longer shapes /exam papers.
-        if blueprints.delete_blueprint(course_id, document_id):
-            logger.info("document.exam_blueprint.removed document=%s reason=role_changed", document_id)
-
-        # Figures are optional: a failure is logged and never fails indexing.
-        stage("images", 90)
-        try:
-            stored_images = document_images.store_document_images(course_id, document_id, sections, chunks)
-            logger.info("document.images.finish document=%s images=%s", document_id, stored_images)
-        except Exception:
-            logger.exception("document.images.error document=%s", document_id)
-            document_images.delete_document_images(course_id, document_id)
+            # Figures are optional: a failure is logged and never fails indexing.
+            stage("images", 90)
+            with api_usage.stage("images_commit"):
+                _commit_images(staged, document_id, filename, course_id, owner_id, retrieval_enabled)
+    finally:
+        # Nothing staged survives a failed or cancelled run (no-op after a commit).
+        document_images.discard_images(staged)
 
     # Suggestions run as a separate Moodle background task so slow LLM
     # generation never holds up indexing completion or the document status.

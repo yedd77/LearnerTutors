@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, DownloadItem, ImageItem, PendingAction
 from app.security import RequireApiKey
-from app.services import llm_provider, pending_actions, retrieval, temp_files
+from app.services import api_usage, llm_provider, pending_actions, retrieval, temp_files
 from app.services import exam_paper as exams
 from app.services import practice_quiz as quizzes
 from app.services import study_sheet as sheets
@@ -219,6 +219,13 @@ async def _exam_paper_response(result: dict, request: ChatRequest, request_id: s
 
 @router.post("", response_model=ChatResponse)
 async def ask(request: ChatRequest, http_request: Request):
+    """Answer a chat message (see ``_ask``); its API requests are counted and logged per request."""
+    request_id = getattr(http_request.state, "request_id", "unknown")
+    with api_usage.track("chat", request_id):
+        return await _ask(request, http_request)
+
+
+async def _ask(request: ChatRequest, http_request: Request):
     """Answer a student's message from the course documents via the RAG graph.
 
     Steps: route to a prompt tool (422 if a slash command has no text), run the
@@ -298,6 +305,7 @@ async def ask(request: ChatRequest, http_request: Request):
             model=request.model or settings.llm_model,
             fallback_provider=request.fallback_provider,
             fallback_model=request.fallback_model,
+            session_id=request.session_id,
         )
         result = await run_rag_graph(route=route, history=history, context=rag_context,
                                      expanded=expanded)

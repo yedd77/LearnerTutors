@@ -47,6 +47,8 @@ os.environ.update({
     "MOODLE_RUNTIME_IMAGE_MODEL": "",
     "MOODLE_RUNTIME_IMAGE_PROVIDER": "openai",
     "MOODLE_RUNTIME_REUSE_CHAT_API_KEY": "false",
+    "MOODLE_RUNTIME_VISION_PROVIDER": "",
+    "MOODLE_RUNTIME_VISION_MODEL": "",
     "LANGSMITH_TRACING": "false",
     "LANGCHAIN_TRACING_V2": "false",
     "TOP_K": "5",
@@ -80,6 +82,7 @@ from app.main import app as fastapi_app  # noqa: E402
 
 # Captured at import so teardown still works when a test monkeypatches get_collection.
 _real_get_collection = vector_store.get_collection
+_real_get_image_collection = vector_store.get_image_collection
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -138,14 +141,24 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(index_jobs_module, "JOB_ROOT", tmp_path / "index_jobs")
     index_jobs_module.reset_for_tests()
     reset_settings_cache()
+    from app.services import figure_relevance
+    figure_relevance.clear_cache()
+    figure_relevance.reset_metrics()
     yield runtime_path
     index_jobs_module.reset_for_tests()
     reset_settings_cache()
-    # Keep one shared Chroma client (fast) but start every test empty.
-    collection = _real_get_collection()
-    ids = collection.get(include=[])["ids"]
-    if ids:
-        collection.delete(ids=ids)
+    # Keep one shared Chroma database (fast) but start every test empty. The
+    # collections are dropped, not emptied record by record: a collection emptied
+    # that way can intermittently fail its next query with "Error creating hnsw
+    # segment reader: Nothing found on disk".
+    names = [_real_get_collection().name, _real_get_image_collection().name]
+    client = vector_store._client
+    for name in names:
+        try:
+            client.delete_collection(name)
+        except Exception:  # pragma: no cover - already gone
+            pass
+    vector_store.reset_vector_store_cache()
 
 
 @pytest.fixture
@@ -268,3 +281,43 @@ def stub_illustration(monkeypatch):
     monkeypatch.setattr(chat_module, "generate_illustration_async", fake_generate_illustration_async)
     monkeypatch.setattr(chat_module.llm_provider, "generate_structured", fake_structured)
     return stub
+
+
+@pytest.fixture
+def figure_judge(monkeypatch):
+    """Replace the per-figure relevance judge (text judge via generate_structured).
+
+    By default every figure is a direct illustration (confidence 0.9). ``.rules``
+    is a list of ``(text, verdict dict)``: the first rule whose text appears in
+    the judged figure's details wins. ``.error`` makes every judgement fail.
+    ``.calls`` records each call (``prompt``, ``figure``).
+    """
+    import app.services.figure_relevance as figure_relevance
+    import app.services.llm_provider as llm_provider
+
+    class Judge:
+        def __init__(self):
+            self.default = {"relevant": True, "relationship": "direct_illustration",
+                            "reason": "test", "confidence": 0.9}
+            self.rules: list[tuple[str, dict]] = []
+            self.error: Exception | None = None
+            self.calls: list[dict] = []
+
+    judge = Judge()
+    figure_relevance.clear_cache()
+    real_structured = llm_provider.generate_structured
+
+    async def fake_structured(messages, schema, provider=None, model=None, **kwargs):
+        if schema is not figure_relevance.FigureJudgement:
+            return await real_structured(messages, schema, provider, model, **kwargs)
+        prompt = messages[-1]["content"]
+        figure = prompt.split("## Figure", 1)[-1]
+        judge.calls.append({"prompt": prompt, "figure": figure, "provider": provider, "model": model})
+        if judge.error is not None:
+            raise judge.error
+        verdict = next((v for text, v in judge.rules if text in figure), judge.default)
+        return schema(**verdict)
+
+    monkeypatch.setattr(llm_provider, "generate_structured", fake_structured)
+    yield judge
+    figure_relevance.clear_cache()

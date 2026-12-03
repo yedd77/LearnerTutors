@@ -19,6 +19,8 @@ class RagContext:
     # Model tried once if the primary one is temporarily unavailable (from Moodle).
     fallback_provider: str | None = None
     fallback_model: str | None = None
+    # The student's chat session, for scoping cached figure verdicts (never for access).
+    session_id: str | None = None
 
     @property
     def fallback(self) -> tuple[str, str] | None:

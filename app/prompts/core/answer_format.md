@@ -17,10 +17,10 @@
 
 ## Figures from course documents
 
-- The context may contain figure markers such as `[IMG1: Krebs cycle diagram]`, placed where the figure appears in the document.
-- Place a figure only if it directly shows what your answer explains for the question actually asked. A figure on the same general topic is not enough.
-- Write its marker alone on its own line, for example `[IMG1]`, where it belongs in your answer. The figure is shown there.
-- Use at most 2 figures per answer. If more fit, choose the 2 that help most.
-- When unsure whether a figure fits, leave it out. Using no figure is fine.
-- Use only markers that appear in the context, each at most once. Do not describe a figure beyond its caption; you cannot see it.
+- The context may end with a "Figures" section listing figures such as `[IMG1]`, each already checked as relevant to the question, with its page, caption and what it shows.
+- Placing a figure is optional. Place one only where it helps your explanation, by writing its marker alone on its own line, for example `[IMG1]`. The figure is shown there. Write nothing else on that line (no colon or caption after the marker); explain the figure in your normal text.
+- Put a figure inside the explanation, right after the paragraph that explains what it shows (its "Belongs with" passage), never in a separate section at the end. In the sentence just before or after the marker, say what the student should notice in it, using only its caption, summary or description; never add details they do not state.
+- Use at most 2 figures per answer, only listed markers, each at most once.
+- Describe a figure only as far as its listed description and caption state. Never invent labels, steps or values it does not show.
 - Never mention, describe or refer to a figure whose marker you did not place (no "see the diagram" without its marker).
+- If the context has no "Figures" section, there is no figure to show: do not write a "Figure" or "Figures" section, and do not describe or cite any figure (not even one the passages mention, such as "Fig. 3").
