@@ -13,7 +13,7 @@ Gemini dimensions) returns ``reindex_required: true``; Moodle then queues a
 reindex. Keys and the reuse flag are not part of the identity.
 
 ``vision_provider``/``vision_model`` select the model that describes document
-images at indexing time (blank = off). ``vision_enabled=false`` means off whatever
+images at indexing time (blank = off). ``vision_enabled=false`` means off whatever 
 provider or model arrives. Vision uses its own key (``<provider>_vision_api_key``,
 which Moodle resolves, also when it reuses an earlier key), else the chat key of its
 provider. A provider/model change reports ``vision_changed`` but not
