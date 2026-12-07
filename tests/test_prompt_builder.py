@@ -87,3 +87,21 @@ def test_every_tool_template_fills_all_placeholders(command):
     assert "topic" in user
     for placeholder in ("{context}", "{history}", "{question}"):
         assert placeholder not in user
+
+
+def test_chat_answers_get_inline_citation_rules():
+    """Free-text answers cite [Sn] inline and never add their own sources block."""
+    core = _core_prompt()
+    assert "## Citing sources" in core
+    assert "Do not copy the passage headers" in core
+    assert '"Relevant Source"' in core
+    ask = build_prompt_bundle(route_message("what is osmosis?"), context="", history="")
+    assert "Cite sources inline with their markers" in ask["messages"][1]["content"]
+
+
+def test_citation_rules_stay_out_of_the_shared_grounding_file():
+    """grounding.md is also sent to the structured /quiz, /flashcards, /exam and /notes
+    calls, which must not put markers in their text, so the inline rules live in
+    answer_format.md (free-text answers only)."""
+    grounding = (CORE_DIR / "grounding.md").read_text(encoding="utf-8")
+    assert "Citing sources" not in grounding

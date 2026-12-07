@@ -431,3 +431,25 @@ def test_calibration_suggestion():
     assert suggest([0.2, 0.5], [0.8, 0.9]) == (0.65, "Clean separation.")
     threshold, note = suggest([0.2, 0.7], [0.6, 0.9])
     assert threshold == 0.7 and note.startswith("Overlap")
+
+
+def test_pdf_page_two_is_page_two_in_the_header_and_the_sources():
+    """A passage from page 2 of a 2-page PDF is labelled page 2 for the model and in
+    the returned sources, and the source keeps the marker of that passage."""
+    doc = fitz.open()
+    for text in ("Mitochondria release energy by respiration.",
+                 "Chloroplasts capture light for photosynthesis."):
+        doc.new_page().insert_text((72, 72), text)
+    content = doc.tobytes()
+    doc.close()
+
+    chunks = chunk_sections(extract_sections("two_pages.pdf", content))
+    assert [chunk["page"] for chunk in chunks] == [1, 2]
+    page_two = next(chunk for chunk in chunks if "Chloroplasts" in chunk["text"])
+    match = {"chunk_id": "doc-1", "text": page_two["text"],
+             "metadata": {"document_id": "7", "filename": "two_pages.pdf",
+                          "page": page_two["page"]}}
+
+    context, sources = retrieval.build_context_and_sources([match])
+    assert context.startswith("[S1] File: two_pages.pdf; page/slide: 2\n")
+    assert [(source.page, source.markers) for source in sources] == [(2, ["S1"])]
