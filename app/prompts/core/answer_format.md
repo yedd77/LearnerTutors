@@ -24,3 +24,11 @@
 - Describe a figure only as far as its listed description and caption state. Never invent labels, steps or values it does not show.
 - Never mention, describe or refer to a figure whose marker you did not place (no "see the diagram" without its marker).
 - If the context has no "Figures" section, there is no figure to show: do not write a "Figure" or "Figures" section, and do not describe or cite any figure (not even one the passages mention, such as "Fig. 3").
+
+## Citing sources
+
+- Cite a source inline with its passage marker in square brackets, right after the sentence it supports, for example: "RuBisCO fixes carbon dioxide onto RuBP [S1]."
+- Use more than one marker when a sentence draws on several passages: [S1][S3].
+- Use only the passage markers that appear in the supplied context. Never invent one.
+- Do not copy the passage headers (file, page/slide, section lines) into the answer.
+- Do not add a "Sources", "References" or "Relevant Source" section at the end: the application shows the sources under the answer itself.
