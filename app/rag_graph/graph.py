@@ -111,6 +111,6 @@ async def run_rag_graph(route: RouteResult, history: list[dict], context: RagCon
         "rag_graph.finish id=%s outcome=%s path=%s attempts=%s llm_calls=%s classified_by=%s duration_ms=%.2f",
         context.request_id, result.get("outcome"), ">".join(result.get("trace", [])),
         result.get("attempts", 0), result.get("llm_calls", 0), result.get("classified_by"),
-        (time.perf_counter() - started) * 1000,
     )
-    return result
+
+  

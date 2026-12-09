@@ -6,8 +6,9 @@ Ollama embedding model, then writes eval/output/evaluation_dataset.{csv,json}
 plus a manifest. A fingerprint of documents, models and versions decides
 whether the cache and the dataset can be reused.
 
-Usage: RAGAS_LLM_MODEL=qwen2.5:7b-instruct python eval/generate_dataset.py
+Usage: RAGAS_LLM_MODEL=qwen2.5:7b-instruct python eval/generate_dataset.py [--size N]
 """
+import argparse
 import os
 import json
 import sys
@@ -42,7 +43,14 @@ DOCUMENT_FOLDER = PROJECT_ROOT / "eval" / "test_docs"
 OUTPUT_FOLDER = PROJECT_ROOT / "eval" / "output"
 CACHE_FOLDER = PROJECT_ROOT / "eval" / "cache"
 
-TESTSET_SIZE = 3
+DEFAULT_TESTSET_SIZE = 3
+
+_parser = argparse.ArgumentParser(description="Build the RAGAS evaluation dataset from eval/test_docs/.")
+_parser.add_argument("--size", type=int, default=DEFAULT_TESTSET_SIZE,
+                     help=f"Number of test questions to generate (default {DEFAULT_TESTSET_SIZE})")
+TESTSET_SIZE = _parser.parse_args().size
+if TESTSET_SIZE < 1:
+    raise SystemExit("--size must be at least 1")
 
 # Supply the evaluation LLM explicitly; embeddings remain independently configured.
 OLLAMA_LLM_MODEL = os.getenv("RAGAS_LLM_MODEL", "").strip()
