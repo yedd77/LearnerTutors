@@ -101,51 +101,10 @@ def _finish(answer: Any, provider: str, labels: _Labels) -> str:
 # ---------------------------------------------------------------------------
 # LangChain backend
 # ---------------------------------------------------------------------------
-# (provider, model) pairs that rejected an explicit temperature in this process.
-# They are sent no temperature from then on, so the provider's default applies.
-_TEMPERATURE_REJECTED: set[tuple[str, str]] = set()
-
-
-def _temperature(settings: Settings, provider: str, model: str) -> float | None:
-    """Configured temperature for this provider, or None to use the provider default."""
-    if (provider, model) in _TEMPERATURE_REJECTED:
-        return None
-    value = {
-        "openai": settings.openai_temperature,
-        "gemini": settings.gemini_temperature,
-        "ollama": settings.ollama_temperature,
-    }.get(provider, -1)
-    return value if value >= 0 else None
-
-
-def _drop_rejected_temperature(exc: BaseException, provider: str, model: str) -> bool:
-    """If ``exc`` is the provider refusing our temperature, remember it and return True.
-
-    Only a 400/422 whose body mentions "temperature" counts, and only when a
-    temperature was actually sent, so the caller retries at most once.
-    """
-    if _temperature(get_settings(), provider, model) is None:
-        return False
-    status, body = _http_details(exc)
-    if status not in (400, 422) or "temperature" not in body.lower():
-        return False
-    _TEMPERATURE_REJECTED.add((provider, model))
-    logger.warning("%s/%s rejected the configured temperature; retrying with the "
-                   "provider default and using it for this model from now on.", provider, model)
-    return True
-
-
 def _invoke(provider: str, model: str, lc_messages: list, *, json_mode: bool = False) -> Any:
-    """``invoke`` a fresh model, retrying once without temperature if the model rejects it."""
+    """``invoke`` a fresh model."""
     llm = _chat_model(provider, model, json_mode=json_mode)      # building sends nothing
-    try:
-        return api_usage.counted(provider, model, lambda: llm.invoke(lc_messages))
-    except Exception as exc:
-        if not _drop_rejected_temperature(exc, provider, model):
-            raise
-    llm = _chat_model(provider, model, json_mode=json_mode)
-    with api_usage.retrying():
-        return api_usage.counted(provider, model, lambda: llm.invoke(lc_messages))
+    return api_usage.counted(provider, model, lambda: llm.invoke(lc_messages))
 
 
 async def _ainvoke(provider: str, model: str, lc_messages: list, *, json_mode: bool = False,
@@ -163,16 +122,7 @@ async def _ainvoke(provider: str, model: str, lc_messages: list, *, json_mode: b
         return llm.with_structured_output(schema) if schema is not None else llm
 
     llm = build()                                               # building sends nothing
-    try:
-        return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        if not _drop_rejected_temperature(exc, provider, model):
-            raise
-    llm = build()
-    with api_usage.retrying():
-        return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
+    return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
 
 
 def _chat_model(provider: str, model: str, *, json_mode: bool = False,
@@ -184,7 +134,6 @@ def _chat_model(provider: str, model: str, *, json_mode: bool = False,
     ``settings`` overrides ``get_settings()`` (used to test unsaved configuration).
     """
     settings = settings or get_settings()
-    temperature = _temperature(settings, provider, model)
     if provider == "openai":
         from langchain_openai import ChatOpenAI
 
@@ -196,10 +145,8 @@ def _chat_model(provider: str, model: str, *, json_mode: bool = False,
             "max_retries": 0,
         }
         # OpenAI-compatible reasoning models only support the API default
-        # (temperature=1) and reject other values. ChatOpenAI already drops it for
-        # gpt-5; other models that reject it are retried without it (_invoke/_ainvoke).
-        if temperature is not None:
-            kwargs["temperature"] = temperature
+        # (temperature=1) and reject other values, so no temperature is sent
+        # (ChatOpenAI's default is None, which omits it).
         if settings.openai_max_completion_tokens > 0:
             kwargs["max_completion_tokens"] = settings.openai_max_completion_tokens
         if json_mode:
@@ -208,11 +155,12 @@ def _chat_model(provider: str, model: str, *, json_mode: bool = False,
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        # Temperature and retries are explicit because the library defaults are 0.7 and 6.
+        # Temperature and retries are explicit because the library defaults are 0.7 and 6;
+        # temperature=None omits it so Gemini uses its own default.
         return ChatGoogleGenerativeAI(
             model=model,
             google_api_key=settings.gemini_api_key,
-            temperature=temperature,
+            temperature=None,
             max_output_tokens=settings.gemini_max_output_tokens or None,
             timeout=settings.gemini_timeout_seconds,
             max_retries=0,
@@ -221,10 +169,9 @@ def _chat_model(provider: str, model: str, *, json_mode: bool = False,
     if provider == "ollama":
         from langchain_ollama import ChatOllama
 
-        # Explicit because Ollama's own default (usually 0.8) is high for grounded answers.
+        # No temperature: Ollama uses the model's own default.
         return ChatOllama(
             model=model,
-            temperature=temperature,
             base_url=settings.ollama_base_url,
             client_kwargs={"timeout": settings.ollama_timeout_seconds},
             format="json" if json_mode else None,
@@ -607,14 +554,7 @@ def describe_image(image: bytes, instructions: str, provider: str, model: str,
     ])]
     try:
         llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
-        try:
-            result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
-        except Exception as exc:
-            if not _drop_rejected_temperature(exc, provider, model):
-                raise
-            llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
-            with api_usage.retrying():
-                result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
+        result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
         return _finish(_message_text(result), provider, _GENERATION)
     except ProviderError:
         raise
