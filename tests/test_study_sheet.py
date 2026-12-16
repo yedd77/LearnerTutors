@@ -7,7 +7,7 @@ import pytest
 
 import app.services.llm_provider as llm_provider
 import app.services.vector_store as vector_store
-from app.services import pending_actions, temp_files
+from app.services import notes_material, pending_actions, temp_files
 from app.services import study_sheet as sheets
 from app.services.llm_provider import ProviderError
 from helpers import chat_body, index_text
@@ -28,13 +28,15 @@ def sample_sheet(**overrides) -> sheets.StudySheet:
     data = dict(
         title="Photosynthesis", coverage="sufficient",
         overview="Plants convert light energy into chemical energy stored in glucose.",
-        key_concepts=["Happens in chloroplasts", "Two stages: light reactions and Calvin cycle"],
+        key_concepts=[{"name": "Chloroplasts", "explanation": "Where photosynthesis happens"},
+                      {"name": "Two stages", "explanation": "Light reactions and the Calvin cycle"}],
         definitions=[{"term": "Chlorophyll", "meaning": "Green pigment that absorbs light"}],
-        main_points=["Water is split, releasing O₂", "CO₂ is fixed in the stroma"],
+        processes=[{"name": "Light reactions", "steps": ["Water is split, releasing O₂",
+                                                          "CO₂ is fixed in the stroma"]}],
         examples=["Greenhouses add CO₂ to raise yield"],
         formulas=[{"expression": "6CO₂ + 6H₂O → C₆H₁₂O₆ + 6O₂",
                    "meaning": "Overall equation"}],
-        remember=["Oxygen comes from water"],
+        important_details=["Oxygen comes from water"],
         summary=["Light energy becomes chemical energy"],
     )
     data.update(overrides)
@@ -43,18 +45,32 @@ def sample_sheet(**overrides) -> sheets.StudySheet:
 
 @pytest.fixture
 def sheet_llm(monkeypatch):
-    """Stub the structured LLM call that writes the sheet; records each call."""
+    """Stub the structured LLM calls of /notes; records each call.
+
+    ``calls`` are the sheet-writing calls (StudySheet); ``plan_calls`` the
+    document-selection calls, answered with ``plan`` (default: nothing picked,
+    so the sheet comes from the vector hits alone).
+    """
 
     class Stub:
         calls: list = []
+        plan_calls: list = []
         sheet = sample_sheet()
+        plan = notes_material.NotesPlan(scope="focused", documents=[])
         error: Exception | None = None
+        plan_error: Exception | None = None
 
     stub = Stub()
     stub.calls = []
+    stub.plan_calls = []
 
     async def fake_structured(messages, schema, provider=None, model=None, *, timeout=None,
                               fallback=None):
+        if schema is notes_material.NotesPlan:
+            stub.plan_calls.append({"messages": messages, "provider": provider, "model": model})
+            if stub.plan_error is not None:
+                raise stub.plan_error
+            return stub.plan
         assert schema is sheets.StudySheet, f"unexpected structured call: {schema.__name__}"
         stub.calls.append({"messages": messages, "provider": provider, "model": model})
         if stub.error is not None:
@@ -121,8 +137,9 @@ def test_sufficient_material_returns_a_downloadable_one_page_pdf(client, auth, s
     # The overview is a lead paragraph without a heading, so check its text.
     for expected in ("Photosynthesis", "Plants convert light energy", "Key concepts",
                      "Important definitions",
-                     "Formulas & equations", "Remember this", "Quick revision summary",
-                     "Biology_0.pdf", "Page 1 of 1", "LearnerTutors"):
+                     "Formulas & equations", "Important details", "Processes & steps",
+                     "Quick revision summary",
+                     "Page 1 of 1", "LearnerTutors", "AI-generated from your course materials"):
         assert expected in text, expected
 
 
@@ -141,10 +158,10 @@ def test_sheet_prompt_is_grounded_in_retrieved_course_text(client, auth, sheet_l
 
 def test_other_tools_are_unchanged(client, auth, stub_generation, sheet_llm):
     material(5)
-    body = chat(client, auth, f"/studyguide {TOPIC}")
+    body = chat(client, auth, f"What is {TOPIC}?")
     assert body["answer"] == "Stubbed answer [S1]." and "download" not in body
     assert sheet_llm.calls == [] and stored_files() == []
-    assert stub_generation.calls[0]["route"].tool.id == "study_guide"
+    assert stub_generation.calls[0]["route"].tool.id == "ask"
 
 
 # --------------------------------------------------------------------------- insufficient

@@ -29,6 +29,8 @@ class RagState(TypedDict, total=False):
     answer: str
     validation: dict[str, Any] | None   # filled by the grounding validator (later track)
     study_sheet: Any              # /notes: StudySheet content; the endpoint renders the PDF
+    notes_scope: Literal["broad", "focused"]   # /notes: how the request reads the course documents
+    sheet_figures: list[dict[str, Any]]        # /notes: figures offered (IMGn), then the ones placed
     quiz: Any                     # /quiz: validated PracticeQuiz
     broader_topic: str            # /quiz needs_expansion: topic offered to the student
     flashcards: Any               # /flashcards: validated FlashcardDeck

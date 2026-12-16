@@ -224,9 +224,8 @@ def test_tool_id_selects_the_quiz_without_a_slash_command(client, auth, quiz_llm
 
 def test_other_replies_have_no_quiz_key(client, auth, stub_generation, quiz_llm):
     material(5)
-    body = chat(client, auth, f"/studyguide {TOPIC}")
-    assert body["answer"] == "Stubbed answer [S1]." and "quiz" not in body
     body = chat(client, auth, f"What is {TOPIC}?")
+    assert body["answer"] == "Stubbed answer [S1]." and "quiz" not in body
     assert "quiz" not in body and quiz_llm.calls == []
 
 

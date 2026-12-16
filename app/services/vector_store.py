@@ -782,10 +782,72 @@ def ordered_document_chunks(document_id: str, course_id: int,
                             heading: str | None = None) -> list[dict]:
     """A document's searchable chunks in reading order, optionally one heading only.
 
-    Used for summaries and study guides of a whole document or section.
+    Used by /notes to read a whole document or section.
     """
     extra = ({"heading": heading},) if heading else ()
     return _fetch_chunks(course_id, document_id, *extra)
+
+
+def document_chunks_at(document_id: str, course_id: int, indexes: list[int]) -> list[dict]:
+    """Chunks ``indexes`` of one searchable document, in reading order (access filter applied)."""
+    wanted = sorted({int(i) for i in indexes if isinstance(i, int) and i >= 0})
+    if not wanted:
+        return []
+    return _fetch_chunks(course_id, document_id, {"chunk_index": {"$in": wanted}})
+
+
+def _natural_key(text: str) -> list:
+    """Sort key that orders "Lecture 2" before "Lecture 10"."""
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text.casefold())]
+
+
+def course_documents(course_id: int) -> list[dict]:
+    """The course's searchable documents with their headings in reading order (for /notes).
+
+    Read with the course/retrieval/visibility filter, so only documents this
+    request may retrieve are listed. Rows: ``document_id``, ``filename``,
+    ``headings`` (distinct, in chunk order), ``chunks`` and ``chars``, ordered
+    by filename (numbers compared as numbers).
+    """
+    collection = get_collection()
+    documents: dict[str, dict] = {}
+    offset = 0
+    while True:
+        result = collection.get(where=_course_where(course_id), limit=2000, offset=offset,
+                                include=["documents", "metadatas"])
+        batch = result.get("ids", [])
+        if not batch:
+            break
+        for text, metadata in zip(result.get("documents") or [], result.get("metadatas") or []):
+            metadata = metadata or {}
+            document_id = str(metadata.get("document_id", ""))
+            entry = documents.setdefault(document_id, {
+                "document_id": document_id, "filename": str(metadata.get("filename", "")),
+                "positions": {}, "chunks": 0, "chars": 0})
+            entry["chunks"] += 1
+            entry["chars"] += len(text or "")
+            heading = str(metadata.get("heading") or "").strip()
+            if heading:
+                index = _chunk_index({"metadata": metadata})
+                position = index if index is not None else 10 ** 9
+                entry["positions"][heading] = min(entry["positions"].get(heading, position), position)
+        offset += len(batch)
+    rows = []
+    for entry in documents.values():
+        positions = entry.pop("positions")
+        rows.append({**entry, "headings": sorted(positions, key=positions.get)})
+    return sorted(rows, key=lambda row: (_natural_key(row["filename"]), row["document_id"]))
+
+
+def chunk_embeddings(course_id: int, chunk_ids: list[str]) -> dict[str, list[float]]:
+    """Stored vectors of searchable chunks by id (others are silently absent)."""
+    ids = list(dict.fromkeys(str(i) for i in chunk_ids if i))
+    if not ids:
+        return {}
+    found = get_collection().get(ids=ids, where=_course_where(course_id), include=["embeddings"])
+    return {chunk_id: list(vector) for chunk_id, vector
+            in zip(found.get("ids", []), _vectors(found.get("embeddings")))
+            if vector is not None and len(vector)}
 
 
 # --------------------------------------------------------------------------- image index
@@ -881,6 +943,18 @@ def index_image_records(document_id: str, filename: str, course_id: int, owner_i
     finally:
         keyword_index.invalidate_course(course_id)
     return len(records)
+
+
+def image_embeddings(course_id: int, image_ids: list[str]) -> dict[str, list[float]]:
+    """Stored vectors of searchable image records by image id (same access filter as chunks)."""
+    ids = list(dict.fromkeys(f"img_{i}" for i in image_ids if i))
+    if not ids:
+        return {}
+    found = get_image_collection().get(ids=ids, where=_course_where(course_id),
+                                       include=["embeddings"])
+    return {record_id[len("img_"):]: list(vector) for record_id, vector
+            in zip(found.get("ids", []), _vectors(found.get("embeddings")))
+            if vector is not None and len(vector)}
 
 
 def _load_image_corpus(collection, course_id: int) -> tuple[list[str], list[str]]:

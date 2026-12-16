@@ -108,9 +108,6 @@ class Settings(BaseSettings):
     # One LLM call reorders the candidates when more than top_k pass the
     # relevance threshold. Fails open to the fused order.
     rag_rerank: bool = True
-    # /studyguide reads a whole document (or section) in order
-    # when it fits in this many characters.
-    summary_context_chars: int = 24000
     # Drop retrieved chunks whose cosine distance is above this value, so off-topic
     # questions get the no-context reply. Unset = use the calibrated default for the
     # active embedding model (see CALIBRATED_MAX_DISTANCE); 0 = disabled.
@@ -153,6 +150,25 @@ class Settings(BaseSettings):
     notes_min_chunks: int = 3
     notes_min_context_chars: int = 1200
     notes_expanded_top_k: int = 20
+    # /notes material selection: one LLM call reads the course's own document list
+    # (filenames and headings, at most notes_catalogue_chars) and picks up to
+    # notes_max_documents documents or sections, and whether the request is broad
+    # (whole documents) or focused (matching sections). It can only pick from that
+    # course-scoped list and fails open to vector search alone.
+    notes_document_selection: bool = True
+    notes_catalogue_chars: int = 12000
+    notes_max_documents: int = 6
+    # Gathered material is sent to the model in batches of at most notes_batch_chars;
+    # more than one batch is condensed per batch and then combined (one more call).
+    # At most notes_max_batches batches: lower-priority material beyond that is left out.
+    notes_batch_chars: int = 24000
+    notes_max_batches: int = 4
+    # Figures offered to the sheet: images on the gathered pages or found by image
+    # search, kept when their vector is within notes_figure_max_distance (cosine) of
+    # a gathered chunk (0 = the text relevance threshold; negative = no limit),
+    # nearest first. No LLM judge calls; the sheet writer decides where each goes.
+    notes_max_figures: int = 6
+    notes_figure_max_distance: float = 0.0
     # /quiz practice quizzes (10 questions). Below these minimums the student is
     # asked whether to broaden the topic (the widened search reuses
     # notes_expanded_top_k, still within the same course).

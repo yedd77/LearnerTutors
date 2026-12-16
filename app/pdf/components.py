@@ -193,7 +193,7 @@ def section_card(section: SectionStyle, rows: list, width: float, theme: Theme,
 
     Open sections have no box, so whitespace and the heading rule separate them
     (the ruled heading is the sheet's repeated motif, like a notebook margin).
-    Callout sections (remember, summary) sit in a tinted box because they hold
+    Callout sections (important details, summary) sit in a tinted box because they hold
     the points a student should re-read last.
 
     Rows are separate table rows so a section can split across pages when a
@@ -227,11 +227,12 @@ def accent_bullet_style(section: SectionStyle, theme: Theme, styles: Styles) -> 
 
 
 def draw_header(canvas, theme: Theme, styles: Styles, title: str, subtitle: str,
-                top: float, width: float) -> float:
+                top: float, width: float, show_brand: bool = True) -> float:
     """Draw the header at ``top``: title, date line, brand, and a teal rule; return its height.
 
     No band or box: the title is the page's focal point and the heavy rule
-    under it echoes the ruled section headings below.
+    under it echoes the ruled section headings below. ``show_brand=False``
+    leaves the brand to the footer, so the title stands alone.
     """
     x = theme.margin
     title_par = Paragraph(rich(title, styles.fonts), styles.title)
@@ -239,16 +240,18 @@ def draw_header(canvas, theme: Theme, styles: Styles, title: str, subtitle: str,
     brand_style = ParagraphStyle("brand", parent=styles.subtitle, fontName=styles.fonts.bold,
                                  textColor=theme.color(theme.primary), alignment=2)
     brand = Paragraph(text(theme.brand_name), brand_style)
-    brand_w = stringWidth(theme.brand_name, styles.fonts.bold, brand_style.fontSize) + 6
-    inner_w = width - brand_w - 8
+    brand_w = (stringWidth(theme.brand_name, styles.fonts.bold, brand_style.fontSize) + 6
+               if show_brand else 0)
+    inner_w = width - brand_w - (8 if show_brand else 0)
     _, th = title_par.wrap(inner_w, 200)
     _, sh = sub_par.wrap(inner_w, 50)
     rule_gap, rule_w = 5.0 * styles.scale, 1.8
     height = th + 2 + sh + rule_gap + rule_w
     title_par.drawOn(canvas, x, top - th)
     sub_par.drawOn(canvas, x, top - th - 2 - sh)
-    _, bh = brand.wrap(brand_w, 30)
-    brand.drawOn(canvas, x + width - brand_w, top - th - 2 - sh + (sh - bh) / 2)
+    if show_brand:
+        _, bh = brand.wrap(brand_w, 30)
+        brand.drawOn(canvas, x + width - brand_w, top - th - 2 - sh + (sh - bh) / 2)
     canvas.saveState()
     canvas.setStrokeColor(theme.color(theme.primary))
     canvas.setLineWidth(rule_w)
@@ -273,15 +276,17 @@ def footer_paragraph(sources_text: str, theme: Theme, styles: Styles) -> Paragra
     return Paragraph(sources_text, styles.footer)
 
 
-def draw_footer(canvas, theme: Theme, styles: Styles, sources: Paragraph, page: int,
+def draw_footer(canvas, theme: Theme, styles: Styles, sources: Paragraph | None, page: int,
                 pages: int, width: float) -> None:
-    """Draw sources, page number and branding at the bottom margin."""
+    """Draw sources (when given), page number and branding at the bottom margin."""
     x, bottom = theme.margin, theme.margin
     brand = _brand_line(theme, styles)
     _, bh = brand.wrap(width - _PAGE_LABEL_W, 40)
-    _, sh = sources.wrap(width - _PAGE_LABEL_W, 200)
     brand.drawOn(canvas, x, bottom)
-    sources.drawOn(canvas, x, bottom + bh + 1)
+    sh = 0
+    if sources is not None:
+        _, sh = sources.wrap(width - _PAGE_LABEL_W, 200)
+        sources.drawOn(canvas, x, bottom + bh + 1)
     canvas.saveState()
     canvas.setFont(styles.footer.fontName, theme.footer_size)
     canvas.setFillColor(theme.color(theme.muted))
@@ -293,8 +298,8 @@ def draw_footer(canvas, theme: Theme, styles: Styles, sources: Paragraph, page: 
     canvas.restoreState()
 
 
-def footer_height(sources: Paragraph, theme: Theme, styles: Styles, width: float) -> float:
-    """Height the footer needs, including its rule."""
+def footer_height(sources: Paragraph | None, theme: Theme, styles: Styles, width: float) -> float:
+    """Height the footer needs, including its rule (no sources line when ``sources`` is None)."""
     _, bh = _brand_line(theme, styles).wrap(width - _PAGE_LABEL_W, 40)
-    _, sh = sources.wrap(width - _PAGE_LABEL_W, 200)
+    sh = sources.wrap(width - _PAGE_LABEL_W, 200)[1] if sources is not None else 0
     return bh + sh + 6

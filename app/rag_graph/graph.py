@@ -10,11 +10,16 @@ START → classify ─conversational─► conversational_reply ─────�
 
 retrieve: hybrid dense + keyword search for the query and any sub-queries.
 refine: LLM rerank (when more candidates than top_k), cut to top_k, then
-neighbour expansion or, for /studyguide, the whole document in order.
+neighbour expansion.
 
-/notes (note_making): grade ─relevant─► refine ─► study_sheet ─► finalize. study_sheet either
-produces StudySheet content (the endpoint renders the PDF) or, when the material is
-too thin, asks to widen the search (needs_expansion) or reports it (insufficient).
+/notes (note_making): grade ─► refine ─► notes_gather ─► study_sheet ─► finalize. grade (and
+rewrite_query, for a repeated query) also sends a poor, exhausted /notes search to refine
+(instead of no_context), so the course's own document list can still be used. notes_gather asks the model which of this course's documents
+or sections fit (broad or focused request), merges them with the vector hits in course order and
+offers figures that are close to that text by vector; with nothing gathered at all it ends in
+no_context. study_sheet writes StudySheet content (in batches plus one combining call when the
+material is long; the endpoint renders the PDF) or, when the material is too thin, asks to
+widen the search (needs_expansion) or reports it (insufficient).
 
 /quiz (practice_quiz): grade ─relevant─► refine ─► practice_quiz ─► finalize. practice_quiz
 produces a validated PracticeQuiz (one retry on an invalid quiz, else quiz_failed) or, when
@@ -65,20 +70,23 @@ def build_graph():
     """Wire the nodes and conditional edges shown in the module docstring and compile the graph."""
     graph = StateGraph(RagState, context_schema=RagContext)
     for name in ("classify", "conversational_reply", "rewrite_query", "retrieve", "grade",
-                 "refine", "generate", "validate", "study_sheet", "practice_quiz", "flashcards",
-                 "exam_paper", "no_context", "finalize"):
+                 "refine", "generate", "validate", "notes_gather", "study_sheet", "practice_quiz",
+                 "flashcards", "exam_paper", "no_context", "finalize"):
         graph.add_node(name, _timed(name, getattr(nodes, name)))
     graph.add_edge(START, "classify")
     graph.add_conditional_edges("classify", nodes.after_classify,
                                 ["conversational_reply", "rewrite_query"])
     graph.add_edge("conversational_reply", "finalize")
-    graph.add_conditional_edges("rewrite_query", nodes.after_rewrite, ["retrieve", "no_context"])
+    graph.add_conditional_edges("rewrite_query", nodes.after_rewrite,
+                                ["retrieve", "no_context", "refine"])
     graph.add_edge("retrieve", "grade")
     graph.add_conditional_edges("grade", nodes.after_grade,
                                 ["refine", "rewrite_query", "no_context"])
     graph.add_conditional_edges("refine", nodes.after_refine,
-                                ["generate", "study_sheet", "practice_quiz", "flashcards",
+                                ["generate", "notes_gather", "practice_quiz", "flashcards",
                                  "exam_paper"])
+    graph.add_conditional_edges("notes_gather", nodes.after_notes_gather,
+                                ["study_sheet", "no_context"])
     graph.add_edge("generate", "validate")
     graph.add_edge("validate", "finalize")
     graph.add_edge("no_context", "finalize")
