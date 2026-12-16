@@ -32,7 +32,7 @@ class SectionStyle:
     label: str
     accent: str            # heading, heading rule and bullet colour
     tint: str = ""         # background of a callout box; unused for open sections
-    callout: bool = False  # tinted box, kept for the recall sections (remember, summary)
+    callout: bool = False  # tinted box, kept for the recall sections (important details, summary)
 
 
 def _font_candidates() -> tuple[tuple[str, str], ...]:
@@ -80,35 +80,41 @@ class Theme:
     gutter: float = 5 * mm          # space between columns and between cards
 
     # Sizes at scale 1.0. Renderers may scale down to fit one page, but body
-    # text never goes below min_body_size.
+    # text never goes below min_body_size: a longer sheet gets more pages instead.
     title_size: float = 19.0
     heading_size: float = 10.5
     body_size: float = 9.4
     lead_size: float = 11.0         # the overview, read first under the title
-    min_body_size: float = 8.0
+    min_body_size: float = 8.8
+    figure_max_height: float = 58 * mm   # document figures placed in a section
     footer_size: float = 7.0
     corner_radius: float = 1.2 * mm
 
     # "Fresh study" palette, built with UI Color Palette (OKLCH, Tailwind stops).
     # One core colour (teal) carries structure, one accent (coral) is kept for
-    # "Remember this" only; everything else is slate neutrals. Contrast on white:
-    # primary 8.8:1, accent 5.0:1, text 16.5:1, muted 6.5:1 (all WCAG AA or better).
+    # "Important details" only; everything else is slate neutrals. Measured
+    # contrast: primary 8.8:1 on white and 7.9:1 on its tint, muted 6.5:1 on white,
+    # text 14.6:1 on the coral tint, accent 5.1:1 on the coral tint (the darker
+    # coral replaces #C14530, which was 4.46:1 there and failed WCAG AA).
     primary: str = "#005454"        # Teal 700: headings, heading rules, bullets
     primary_tint: str = "#EDF5F5"   # very light teal: summary box
-    accent: str = "#C14530"         # Coral 500: the one accent
-    accent_tint: str = "#FCEEEA"    # very light coral: "Remember this" box
+    accent: str = "#B23F2B"         # deep coral: the one accent
+    accent_tint: str = "#FCEEEA"    # very light coral: "Important details" box
     text: str = "#182026"           # Slate 900
     muted: str = "#545F68"          # Slate 600
     rule: str = "#CED9E2"           # Slate 100: hairlines only, never text
 
     sections: dict[str, SectionStyle] = field(default_factory=lambda: {
         "overview": SectionStyle("Topic overview", "#005454"),
+        "learning_objectives": SectionStyle("Learning objectives", "#005454"),
         "key_concepts": SectionStyle("Key concepts", "#005454"),
         "definitions": SectionStyle("Important definitions", "#005454"),
-        "main_points": SectionStyle("Main points", "#005454"),
+        "processes": SectionStyle("Processes & steps", "#005454"),
+        "classifications": SectionStyle("Classifications", "#005454"),
+        "comparisons": SectionStyle("Comparisons", "#005454"),
         "examples": SectionStyle("Examples & applications", "#005454"),
         "formulas": SectionStyle("Formulas & equations", "#005454"),
-        "remember": SectionStyle("Remember this", "#C14530", "#FCEEEA", callout=True),
+        "important_details": SectionStyle("Important details", "#B23F2B", "#FCEEEA", callout=True),
         "summary": SectionStyle("Quick revision summary", "#005454", "#EDF5F5", callout=True),
     })
     font_pairs: tuple[tuple[str, str], ...] = field(default_factory=_font_candidates)

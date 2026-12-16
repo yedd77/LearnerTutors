@@ -17,6 +17,7 @@ from app.services import api_usage, document_images, figure_relevance, llm_provi
 from app.services import exam_blueprint as blueprints
 from app.services import exam_paper as exams
 from app.services import flashcards as decks
+from app.services import notes_material
 from app.services import practice_quiz as quizzes
 from app.services import study_sheet as sheets
 
@@ -47,8 +48,6 @@ class Ranking(BaseModel):
     ranking: list[int] = Field(default_factory=list)
 
 
-# Tools that read a whole document/section in order when the hits point to one.
-DOCUMENT_LEVEL_TOOLS = frozenset({"study_guide"})
 MAX_SUB_QUERIES = 2
 RERANK_EXCERPT_CHARS = 600
 
@@ -202,12 +201,17 @@ async def rewrite_query(state: RagState, runtime: Runtime[RagContext]) -> dict:
     queries = list(dict.fromkeys([query, *sub_queries[:MAX_SUB_QUERIES]]))
     # A retry with the same text would return the same chunks: stop instead.
     repeated = attempts > 0 and query.casefold() == state.get("search_query", "").casefold()
-    return {"search_query": query, "search_queries": queries,
-            "next_step": "no_context" if repeated else "retrieve", "llm_calls": 1}
+    next_step = "retrieve"
+    if repeated:
+        # /notes can still use the course's document list (see grade).
+        notes = sheets.is_notes(state["route"].tool.id) and get_settings().notes_document_selection
+        next_step = "refine" if notes else "no_context"
+    return {"search_query": query, "search_queries": queries, "next_step": next_step,
+            "llm_calls": 1}
 
 
 def after_rewrite(state: RagState) -> str:
-    """Edge: retrieve, or no_context when a retry would repeat the same query."""
+    """Edge: retrieve; no_context when a retry would repeat the same query (refine for /notes)."""
     return state["next_step"]
 
 
@@ -271,6 +275,10 @@ async def grade(state: RagState, runtime: Runtime[RagContext]) -> dict:
         and state.get("attempts", 0) < max_attempts(settings)
     ):
         next_step = "rewrite_query"
+    elif sheets.is_notes(state["route"].tool.id) and settings.notes_document_selection:
+        # /notes can still find material through the course's document list
+        # (file names and headings); notes_gather ends in no_context if not.
+        next_step = "refine"
     else:
         next_step = "no_context"
     return {"matches": relevant, "grade": "relevant" if relevant else "poor", "next_step": next_step}
@@ -306,9 +314,7 @@ async def refine(state: RagState, runtime: Runtime[RagContext]) -> dict:
     1. Rerank with one LLM call when more than top_k candidates are relevant
        (RAG_RERANK; fails open to the fused order).
     2. Keep the best top_k.
-    3. /studyguide reads the dominant document or section in
-       order when it fits; otherwise the best hits are merged with their
-       neighbouring chunks.
+    3. Merge the best hits with their neighbouring chunks.
     """
     ctx = runtime.context
     settings = get_settings()
@@ -325,19 +331,13 @@ async def refine(state: RagState, runtime: Runtime[RagContext]) -> dict:
 
     loop = asyncio.get_running_loop()
     executor = retrieval.get_retrieval_executor()
-    passages = None
-    if state["route"].tool.id in DOCUMENT_LEVEL_TOOLS:
-        passages = await loop.run_in_executor(executor, retrieval.document_passages, matches,
-                                              ctx.course_id, settings.summary_context_chars)
-    document_level = passages is not None
-    if passages is None:
-        passages = await loop.run_in_executor(executor, vector_store.expand_with_neighbours, matches,
-                                              ctx.course_id, settings.retrieval_neighbour_hits)
-    chat_logger.info("chat.retrieval.refined id=%s candidates=%s passages=%s chunks=%s document_level=%s",
+    passages = await loop.run_in_executor(executor, vector_store.expand_with_neighbours, matches,
+                                          ctx.course_id, settings.retrieval_neighbour_hits)
+    chat_logger.info("chat.retrieval.refined id=%s candidates=%s passages=%s chunks=%s",
                      ctx.request_id, len(state["matches"]), len(passages),
-                     retrieval.chunk_count(passages), document_level)
+                     retrieval.chunk_count(passages))
     tool_id = state["route"].tool.id
-    next_step = ("study_sheet" if sheets.is_notes(tool_id)
+    next_step = ("notes_gather" if sheets.is_notes(tool_id)
                  else "practice_quiz" if quizzes.is_quiz(tool_id)
                  else "flashcards" if decks.is_flashcards(tool_id) else "generate")
     if exams.is_exam(tool_id):
@@ -351,9 +351,84 @@ async def refine(state: RagState, runtime: Runtime[RagContext]) -> dict:
 
 
 def after_refine(state: RagState) -> str:
-    """Edge: generate, study_sheet for /notes, practice_quiz for /quiz, flashcards for
+    """Edge: generate, notes_gather for /notes, practice_quiz for /quiz, flashcards for
     /flashcards, or exam_paper for /exam."""
     return state["next_step"]
+
+
+async def notes_gather(state: RagState, runtime: Runtime[RagContext]) -> dict:
+    """/notes: add the course documents/sections that fit the request to the vector hits.
+
+    1. List this course's searchable documents with their headings (access
+       filter of runtime.context's course only).
+    2. One LLM call picks documents or sections and says whether the request
+       is broad or focused; it can only pick from that list (fails open).
+    3. Merge with the refined vector hits, deduplicated, in course order.
+    4. Offer figures whose vectors are close to the gathered text.
+    Nothing gathered at all (no hits, nothing picked) ends in no_context.
+    """
+    ctx = runtime.context
+    settings = get_settings()
+    loop = asyncio.get_running_loop()
+    executor = retrieval.get_retrieval_executor()
+    hits = state.get("matches", [])
+    documents = []
+    if ctx.include_course_documents and settings.notes_document_selection:
+        documents = await loop.run_in_executor(executor, vector_store.course_documents, ctx.course_id)
+    # The original request (route.question) describes what to cover, not the search query.
+    scope, selections, calls = await notes_material.select_documents(
+        state["route"].question, state.get("history", []), documents, ctx.provider, ctx.model,
+        ctx.fallback, settings, ctx.request_id)
+    passages = await loop.run_in_executor(
+        executor, notes_material.gather, hits, selections, scope, ctx.course_id, documents,
+        settings, ctx.request_id)
+    queries = state.get("search_queries") or [state.get("search_query") or state["route"].question]
+    figures = await loop.run_in_executor(
+        executor, api_usage.bind(notes_material.select_figures), passages, queries,
+        ctx.course_id, ctx.include_course_documents, settings, ctx.request_id)
+    chat_logger.info("chat.notes.gathered id=%s scope=%s documents=%s hits=%s selected=%s "
+                     "passages=%s chunks=%s figures=%s", ctx.request_id, scope, len(documents),
+                     len(hits), len(selections), len(passages), retrieval.chunk_count(passages),
+                     len(figures))
+    return {"matches": passages, "notes_scope": scope, "sheet_figures": figures,
+            "next_step": "study_sheet" if passages else "no_context", "llm_calls": calls}
+
+
+def after_notes_gather(state: RagState) -> str:
+    """Edge: study_sheet, or no_context when nothing at all was found for /notes."""
+    return state["next_step"]
+
+
+async def _write_sheet(question: str, passages: list[dict], figures: list[dict], scope: str,
+                       history: list[dict], ctx: RagContext, settings: Settings
+                       ) -> tuple[sheets.StudySheet, int]:
+    """The sheet from one call, or from one call per batch plus one combining call.
+
+    Batches run one at a time so a long request never floods the provider.
+    Returns the sheet and the number of LLM calls made.
+    """
+    groups = notes_material.batches(passages, max(1000, settings.notes_batch_chars))
+    groups = groups[:max(1, settings.notes_max_batches)]   # gather already caps the total
+    if len(groups) == 1:
+        context = notes_material.batch_context(groups[0], 0, figures)
+        sheet = await sheets.generate_study_sheet(question, context, history, ctx.provider,
+                                                  ctx.model, ctx.fallback, scope)
+        return sheet, 1
+    partials, start = [], 0
+    for number, group in enumerate(groups, 1):
+        context = notes_material.batch_context(group, start, figures)
+        start += len(group)
+        partials.append(await sheets.generate_study_sheet(
+            question, context, history, ctx.provider, ctx.model, ctx.fallback, scope,
+            part=(number, len(groups))))
+    useful = [p for p in partials if p.has_content()]
+    if not useful:
+        return partials[0], len(groups)
+    if len(useful) == 1:
+        return useful[0], len(groups)
+    sheet = await sheets.combine_study_sheets(question, useful, history, ctx.provider, ctx.model,
+                                              ctx.fallback, scope)
+    return sheet, len(groups) + 1
 
 
 async def study_sheet(state: RagState, runtime: Runtime[RagContext]) -> dict:
@@ -361,15 +436,18 @@ async def study_sheet(state: RagState, runtime: Runtime[RagContext]) -> dict:
 
     Too little material on a normal search asks the student before widening it
     (needs_expansion); too little after a widened search is reported honestly
-    (insufficient). Either way no sheet is made. The PDF itself is rendered by
-    the chat endpoint, not here.
+    (insufficient). Either way no sheet is made. Long material is written in
+    batches and combined (see _write_sheet). Only figures that were offered
+    are kept. The PDF itself is rendered by the chat endpoint, not here.
     """
     ctx = runtime.context
     settings = get_settings()
     matches = state["matches"]
     question = state["route"].question
     expanded = bool(state.get("expanded"))
+    scope = state.get("notes_scope") or "focused"
     limited = {"matches": [], "sources": [], "context": "", "study_sheet": None,
+               "sheet_figures": [],
                "answer": (sheets.still_limited_message(question) if expanded
                           else sheets.ask_to_expand_message(question)),
                "outcome": "insufficient" if expanded else "needs_expansion"}
@@ -379,20 +457,24 @@ async def study_sheet(state: RagState, runtime: Runtime[RagContext]) -> dict:
         return limited
 
     context, sources = retrieval.build_context_and_sources(matches)
+    offered = state.get("sheet_figures") or []
     started = time.perf_counter()
-    chat_logger.info("chat.llm.start id=%s provider=%s model=%s task=study_sheet",
-                     ctx.request_id, ctx.provider, ctx.model)
+    chat_logger.info("chat.llm.start id=%s provider=%s model=%s task=study_sheet scope=%s",
+                     ctx.request_id, ctx.provider, ctx.model, scope)
     # Uses the original question (route.question), never the rewritten search query.
-    sheet = await sheets.generate_study_sheet(question, context, state.get("history", []),
-                                              ctx.provider, ctx.model, ctx.fallback)
-    chat_logger.info("chat.llm.finish id=%s task=study_sheet coverage=%s duration_ms=%.2f",
-                     ctx.request_id, sheet.coverage, (time.perf_counter() - started) * 1000)
+    sheet, calls = await _write_sheet(question, matches, offered, scope, state.get("history", []),
+                                      ctx, settings)
+    chat_logger.info("chat.llm.finish id=%s task=study_sheet coverage=%s calls=%s duration_ms=%.2f",
+                     ctx.request_id, sheet.coverage, calls, (time.perf_counter() - started) * 1000)
     if sheet.coverage == "limited" or not sheet.has_content():
         chat_logger.info("chat.study_sheet.limited id=%s chunks=%s expanded=%s reason=model",
                          ctx.request_id, len(matches), expanded)
-        return {**limited, "llm_calls": 1}
+        return {**limited, "llm_calls": calls}
+    placed = sheets.placed_figures(sheet, offered)
+    chat_logger.info("chat.study_sheet.figures id=%s offered=%s placed=%s",
+                     ctx.request_id, len(offered), len(placed))
     return {"study_sheet": sheet, "context": context, "sources": sources, "answer": "",
-            "outcome": "study_sheet", "llm_calls": 1}
+            "sheet_figures": placed, "outcome": "study_sheet", "llm_calls": calls}
 
 
 async def practice_quiz(state: RagState, runtime: Runtime[RagContext]) -> dict:

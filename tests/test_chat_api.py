@@ -197,7 +197,8 @@ def test_natural_language_explain_does_not_generate_an_illustration(client, auth
 
 
 def test_other_commands_do_not_generate_illustrations(client, auth, stub_generation, stub_illustration, bio):
-    ask(client, auth, "/studyguide photosynthesis")
+    ask(client, auth, "/quiz photosynthesis")
+    ask(client, auth, "What is photosynthesis?")
     assert stub_illustration.calls == 0
     assert stub_illustration.checks == []
 
@@ -248,9 +249,10 @@ def test_removed_extract_tool_id_is_422(client, auth, stub_generation):
 
 def test_explicit_tool_id_is_honoured(client, auth, stub_generation, bio):
     # /flashcards now has its own structured node (tests/test_flashcards.py), so use a
-    # tool that still goes through plain generation.
-    ask(client, auth, "make something", tool_id="study_guide")
-    assert stub_generation.calls[0]["route"].tool.id == "study_guide"
+    # tool that still goes through plain generation. The text alone would route to
+    # flashcards; the explicit tool_id wins.
+    ask(client, auth, "make flashcards about cells", tool_id="ask")
+    assert stub_generation.calls[0]["route"].tool.id == "ask"
 
 
 def test_flashcards_reply_is_a_structured_deck(client, auth, stub_generation, monkeypatch):
@@ -282,7 +284,7 @@ def test_flashcards_reply_is_a_structured_deck(client, auth, stub_generation, mo
     assert "Cell question" not in body["answer"] and "Cell answer" not in body["answer"]
     assert stub_generation.calls == []      # no plain Markdown generation any more
     # Other tools' replies never carry the key.
-    assert "flashcards" not in ask(client, auth, "/studyguide mitochondria").json()
+    assert "flashcards" not in ask(client, auth, "What are mitochondria?").json()
 
 
 def test_command_without_a_request_is_422(client, auth, stub_generation):

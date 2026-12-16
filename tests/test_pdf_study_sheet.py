@@ -17,9 +17,10 @@ def sheet(**overrides) -> StudySheet:
     data = dict(
         title="Cell Respiration", coverage="sufficient",
         overview="Cells release energy from glucose to make ATP.",
-        key_concepts=["Glycolysis happens in the cytoplasm", "The Krebs cycle runs in mitochondria"],
+        key_concepts=[{"name": "Glycolysis", "explanation": "Happens in the cytoplasm"},
+                      {"name": "Krebs cycle", "explanation": "Runs in the mitochondria"}],
         definitions=[{"term": "ATP", "meaning": "The cell's energy currency"}],
-        main_points=["Aerobic respiration needs oxygen"],
+        important_details=["Aerobic respiration needs oxygen"],
         summary=["Glucose + oxygen gives energy, CO₂ and water"],
     )
     data.update(overrides)
@@ -60,22 +61,25 @@ def test_typical_sheet_is_one_a4_page_with_header_and_footer():
     assert (round(width), round(height)) == (595, 842)   # A4 portrait in points
     text = all_text(doc)
     assert "Cell Respiration" in text and "Generated 20 November 2026" in text
-    assert "Sources: Week3.pdf (p. 2, 5)" in text and "Page 1 of 1" in text
+    assert "Page 1 of 1" in text
+    assert "Sources:" not in text and "Week3.pdf" not in text        # no sources line
+    assert "AI-generated from your course materials. Check important details against the original documents." in text
     assert doc.metadata["title"] == "Cell Respiration" and doc.metadata["author"] == "LearnerTutors"
 
 
 def test_only_sections_with_content_appear():
     text = all_text(pdf_doc(render_study_sheet(sheet(), SOURCES)))
     assert "Key concepts" in text and "Important definitions" in text
-    for absent in ("Formulas & equations", "Examples & applications", "Remember this"):
+    for absent in ("Formulas & equations", "Examples & applications", "Processes & steps",
+                   "Comparisons", "Classifications", "Learning objectives"):
         assert absent not in text
 
 
 def test_short_sheets_grow_and_body_text_is_never_below_the_minimum():
     result = render_study_sheet(sheet(), SOURCES)
     assert result.scale > 1.0
-    long = sheet(main_points=[f"Point {i}: " + "aerobic respiration releases energy " * 6
-                              for i in range(10)])
+    long = sheet(important_details=[f"Point {i}: " + "aerobic respiration releases energy " * 6
+                                    for i in range(10)])
     for res in (result, render_study_sheet(long, SOURCES)):
         sizes = font_sizes(pdf_doc(res), skip_scripts=True)
         # Footer text and sub/superscripts (e.g. the 2 in CO₂) are the only text
@@ -86,7 +90,9 @@ def test_short_sheets_grow_and_body_text_is_never_below_the_minimum():
 def test_too_much_content_flows_onto_more_pages_without_losing_text():
     items = [f"Item {i:02d} unique-marker-{i:02d} " + "the electron transport chain pumps protons " * 4
              for i in range(12)]
-    big = sheet(key_concepts=items, main_points=items, examples=items[:8])
+    big = sheet(key_concepts=[{"name": f"Concept {i}", "explanation": item}
+                              for i, item in enumerate(items)],
+                important_details=items, examples=items[:8])
     result = render_study_sheet(big, SOURCES)
     doc = pdf_doc(result)
     assert result.pages == doc.page_count > 1
@@ -111,10 +117,7 @@ def test_sources_line(count, expected):
     assert expected in sources_text(sources)
 
 
-def test_caret_formulas_print_as_scripts_and_snake_case_sources_stay():
+def test_caret_formulas_print_as_scripts():
     maths = sheet(formulas=[{"expression": "a^2 + b^2 = c^2", "meaning": "mean of x_i over n"}])
-    sources = [SourceItem(document_id="d1", filename="week_03_notes.pdf", page=1, chunk_id="c1",
-                          excerpt="", markers=["S1"])]
-    text = all_text(pdf_doc(render_study_sheet(maths, sources)))
+    text = all_text(pdf_doc(render_study_sheet(maths, SOURCES)))
     assert "^" not in text and "x_i" not in text
-    assert "week_03_notes.pdf" in text

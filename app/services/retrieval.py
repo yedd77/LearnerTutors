@@ -1,5 +1,4 @@
 """Retrieval helpers shared by the chat endpoint and the RAG graph."""
-from collections import Counter
 import re
 import logging
 import threading
@@ -86,51 +85,41 @@ def chunk_count(matches: list[dict]) -> int:
     return sum(int(match.get("chunk_count", 1)) for match in matches)
 
 
-def document_scope(matches: list[dict]) -> tuple[str, str | None] | None:
-    """The document (and heading) most hits come from, if at least half do.
+def page_passages(chunks: list[dict], split_headings: bool = False,
+                  max_chars: int | None = None) -> list[dict]:
+    """Merge consecutive chunks of one document page into one passage, in the given order.
 
-    Lets /studyguide read that document or section in order
-    instead of scattered similar chunks. None when hits are spread out or were
-    indexed before chunk positions were stored.
+    ``chunks`` are rows with a ``chunk_index`` (e.g. from ordered_document_chunks).
+    A chunk joins the previous passage when it is the same document and page
+    and directly follows it. ``split_headings`` also starts
+    a new passage at a heading change; ``max_chars`` caps a passage's length.
+    Each passage records ``chunk_count``, ``chunk_range``, ``chunk_ends`` and
+    ``chunk_ids``.
     """
-    positioned = [m for m in matches if isinstance(m["metadata"].get("chunk_index"), int)]
-    if not positioned:
-        return None
-    document_id, count = Counter(str(m["metadata"].get("document_id")) for m in positioned).most_common(1)[0]
-    if count * 2 < len(matches):
-        return None
-    headings = Counter(str(m["metadata"].get("heading") or "") for m in positioned
-                       if str(m["metadata"].get("document_id")) == document_id)
-    heading, heading_count = headings.most_common(1)[0]
-    return document_id, (heading if heading and heading_count * 2 >= count else None)
-
-
-def document_passages(matches: list[dict], course_id: int, max_chars: int) -> list[dict] | None:
-    """Read the dominant document/section of ``matches`` in order, one passage per page.
-
-    Returns None (use the normal passages) when there is no dominant document
-    or it does not fit in ``max_chars``. Reads go through the vector store's
-    access filter.
-    """
-    scope = document_scope(matches)
-    if scope is None:
-        return None
-    document_id, heading = scope
-    chunks = vector_store.ordered_document_chunks(document_id, course_id, heading)
-    if not chunks or sum(len(c["text"]) for c in chunks) > max_chars:
-        return None
     passages: list[dict] = []
     for chunk in chunks:
-        index = chunk["metadata"]["chunk_index"]
-        if passages and passages[-1]["metadata"].get("page") == chunk["metadata"].get("page"):
-            passage = passages[-1]
-            passage["text"] = vector_store.merge_chunk_texts(passage["text"], chunk["text"])
-            passage["chunk_count"] += 1
-            passage["chunk_range"] = (passage["chunk_range"][0], index)
-            passage["chunk_ends"][index] = len(passage["text"])
+        metadata = chunk["metadata"]
+        index = metadata["chunk_index"]
+        last = passages[-1] if passages else None
+        joins = (
+            last is not None
+            and last["metadata"].get("document_id") == metadata.get("document_id")
+            and last["metadata"].get("page") == metadata.get("page")
+            and last["chunk_range"][1] == index - 1
+            and (not split_headings
+                 or str(last["metadata"].get("heading") or "") == str(metadata.get("heading") or ""))
+            and (max_chars is None or len(last["text"]) + len(chunk["text"]) <= max_chars)
+        )
+        if joins:
+            last["text"] = vector_store.merge_chunk_texts(last["text"], chunk["text"])
+            last["chunk_count"] += 1
+            last["chunk_range"] = (last["chunk_range"][0], index)
+            last["chunk_ends"][index] = len(last["text"])
+            last["chunk_ids"].append(chunk["chunk_id"])
         else:
             passages.append({**chunk, "distance": None, "chunk_count": 1, "chunk_range": (index, index),
-                             "chunk_ends": {index: len(chunk["text"])}})
+                             "chunk_ends": {index: len(chunk["text"])},
+                             "chunk_ids": [chunk["chunk_id"]]})
     return passages
 
 

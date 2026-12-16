@@ -134,6 +134,31 @@ def _resolve_pending(request: ChatRequest, request_id: str) -> RouteResult | str
     return RouteResult(tool=get_tool(pending.tool_id), question=question, explicit_command=True)
 
 
+def _sheet_images(placed: list[dict], course_id: int) -> list:
+    """The PNGs of the figures a study sheet places, read for this request's course only.
+
+    Each image goes through document_images.image_path with the vector store's
+    access filter, so a figure of a deleted, disabled or other course's
+    document is skipped (never an error).
+    """
+    from app.pdf.study_sheet import SheetImage
+    from app.services import document_images, vector_store
+
+    images = []
+    for figure in placed:
+        path = document_images.image_path(figure["image_id"], course_id, figure["document_id"],
+                                          vector_store.document_visible)
+        if path is None:
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        images.append(SheetImage(section=figure["section"], after_item=figure.get("after_item"),
+                                 png=data, caption=figure.get("label") or ""))
+    return images
+
+
 async def _study_sheet_response(result: dict, request: ChatRequest, request_id: str,
                                 request_started: float) -> ChatResponse:
     """Render the study sheet PDF, store it temporarily and describe the download.
@@ -149,7 +174,9 @@ async def _study_sheet_response(result: dict, request: ChatRequest, request_id: 
     ttl_minutes = max(1, settings.study_sheet_ttl_minutes)
     started = time.perf_counter()
     try:
-        rendered = await asyncio.to_thread(render_study_sheet, sheet, sources)
+        figures = await asyncio.to_thread(_sheet_images, result.get("sheet_figures") or [],
+                                          request.course_id)
+        rendered = await asyncio.to_thread(render_study_sheet, sheet, sources, figures=figures)
         stored = await asyncio.to_thread(
             temp_files.store, rendered.pdf, course_id=request.course_id,
             user_id=request.user_id, filename=f"{sheet.title} study sheet",

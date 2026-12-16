@@ -91,6 +91,12 @@ def test_omitted_or_empty_disabled_tools_change_nothing(client, auth, stub_gener
         assert chat(client, auth, "/exam enzymes", **extra).json()["answer"] != TURNED_OFF
 
 
+def test_removed_study_guide_tool_in_disabled_tools_is_ignored(client, auth, stub_generation):
+    index_text("bio", "Enzymes speed up chemical reactions in cells.")
+    response = chat(client, auth, "What are enzymes?", disabled_tools=["study_guide"])
+    assert response.status_code == 200, response.text
+
+
 def test_removed_summarization_tool_in_disabled_tools_is_ignored(client, auth, stub_generation):
     # Moodle may still send the old /summarize tool id; it must not fail the request.
     index_text("d1", "Enzymes are biological catalysts that speed up reactions.")

@@ -17,7 +17,6 @@ def test_exam_command():
     ("/flashcards", "flashcards"),
     ("/explain", "concept_explanation"),
     ("/quiz", "practice_quiz"),
-    ("/studyguide", "study_guide"),
 ])
 def test_every_slash_command_routes_to_its_tool(command, tool_id):
     result = route_message(f"{command} cell division")
@@ -54,7 +53,7 @@ def test_command_without_text_leaves_empty_question():
     ("give me a summary of the lecture", "ask"),
     ("flashcards for week 3", "flashcards"),
     ("quiz me on cell biology", "practice_quiz"),
-    ("I need a study guide for the midterm", "study_guide"),
+    ("I need a study guide for the midterm", "ask"),
     ("explain osmosis to me", "concept_explanation"),
     # Quoting/verbatim wording has no dedicated tool; it falls through to the default.
     ("what is the exact wording of the definition?", "ask"),
@@ -110,6 +109,15 @@ def test_every_tool_has_a_prompt_file():
     for tool in TOOLS.values():
         assert (PROMPT_DIR / "tools" / tool.prompt_file).is_file(), tool.id
     assert get_tool("ask").id == "ask"
+
+
+def test_study_guide_command_was_removed():
+    assert "study_guide" not in TOOLS
+    assert all(item["command"] != "/studyguide" for item in get_tool_menu())
+    result = route_message("/studyguide cell division")
+    assert result.tool.id == "ask" and result.explicit_command is False
+    with pytest.raises(ValueError):
+        get_tool("study_guide")
 
 
 def test_summarize_command_was_removed():
