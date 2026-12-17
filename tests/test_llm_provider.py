@@ -639,3 +639,25 @@ def test_provider_error_retryable_flag():
     assert llm._langchain_error(openai_status_error(502), "openai", llm._CHAT).retryable is True
     assert llm._langchain_error(openai_status_error(401), "openai", llm._CHAT).retryable is False
     assert llm._langchain_error(ValueError("bad json"), "openai", llm._CHAT).retryable is False
+
+
+# --------------------------------------------------------------------------- event loop
+def test_async_call_builds_the_model_off_the_event_loop(monkeypatch):
+    """Building a model imports the provider package and loads CA bundles; on the event
+    loop that stalled every other request while a configuration test was failing."""
+    import threading
+
+    build_threads = []
+
+    def recording_chat_model(provider, model, *, json_mode=False, settings=None):
+        build_threads.append(threading.get_ident())
+        return FakeLLM(reply="OK")
+
+    monkeypatch.setattr(llm, "_chat_model", recording_chat_model)
+
+    async def run():
+        return threading.get_ident(), await llm.check_generation("openai", "gpt-x", get_settings())
+
+    loop_thread, reply = asyncio.run(run())
+    assert reply == "OK"
+    assert len(build_threads) == 1 and build_threads[0] != loop_thread

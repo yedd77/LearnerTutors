@@ -121,7 +121,11 @@ async def _ainvoke(provider: str, model: str, lc_messages: list, *, json_mode: b
             llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
         return llm.with_structured_output(schema) if schema is not None else llm
 
-    llm = build()                                               # building sends nothing
+    # Building sends nothing, but it is blocking work: the first call imports the provider
+    # package, and every build makes new HTTP clients that each load the CA bundle
+    # (~0.2 s per client, more under load). Off the event loop, so other requests are not
+    # stalled meanwhile (failing configuration tests froze /health for several seconds).
+    llm = await asyncio.to_thread(build)
     return await api_usage.acounted(provider, model, lambda: llm.ainvoke(lc_messages))
 
 
