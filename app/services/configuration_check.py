@@ -224,8 +224,10 @@ async def check_vision(settings: Settings) -> CheckResult:
     try:
         # The thread cannot be cancelled; on timeout it finishes in the background.
         await asyncio.wait_for(
-            asyncio.to_thread(llm_provider.describe_image, _vision_check_image(),
-                              "Describe this image in five words.", provider, model, settings),
+            # The test image is drawn in the thread too (importing PIL blocks).
+            asyncio.to_thread(lambda: llm_provider.describe_image(
+                _vision_check_image(), "Describe this image in five words.",
+                provider, model, settings)),
             LLM_CHECK_TIMEOUT_SECONDS,
         )
     except asyncio.CancelledError:
