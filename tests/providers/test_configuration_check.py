@@ -5,6 +5,7 @@ All offline: the chat-model factory and the image HTTP call are replaced with fa
 import asyncio
 import base64
 import logging
+import time
 
 import httpx
 import pytest
@@ -75,6 +76,12 @@ def openai_status_error(status: int, body: str = '{"error":"nope"}'):
     request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
     response = httpx.Response(status, text=body, request=request)
     return openai.APIStatusError("provider failed", response=response, body=None)
+
+
+@pytest.fixture(autouse=True)
+def real_fallback_checks(monkeypatch):
+    """These tests cover the real fallback checks, whatever the debug switch is set to."""
+    monkeypatch.setattr(checks, "DEBUG_SKIP_FALLBACK_CHECKS", False)
 
 
 @pytest.fixture
@@ -223,6 +230,34 @@ def test_timeout_fails(client, auth, chat_models, image_api, monkeypatch):
     assert body["fallback_model"]["status"] == "pass"
 
 
+def test_slow_image_times_out_without_failing_the_others(client, auth, chat_models, image_api,
+                                                          monkeypatch):
+    monkeypatch.setattr(checks, "IMAGE_CHECK_TIMEOUT_SECONDS", 0.05)
+
+    def slow_post(url, headers, json, timeout):
+        time.sleep(0.5)
+        return FakeImageResponse()
+
+    monkeypatch.setattr(illustrations.requests, "post", slow_post)
+    body = results(client.post(URL, headers=auth, json=FULL))
+    assert body["image_generation"] == {
+        "status": "fail", "message": "Image generation (OpenAI) did not respond in time."}
+    assert body["llm"]["status"] == "pass" and body["fallback_model"]["status"] == "pass"
+
+
+def test_shipped_defaults_test_the_fallback_and_bound_the_image_check():
+    """The debug switch must ship off, and the image limit must stay under Moodle's wait.
+
+    The autouse fixture patches the switch, so its shipped value is read from the source.
+    """
+    from pathlib import Path
+
+    assert "\nDEBUG_SKIP_FALLBACK_CHECKS = False\n" in Path(checks.__file__).read_text(encoding="utf-8")
+    # A 58 s test reached Moodle and 120 s tests did not; keep the slowest check under that.
+    assert checks.IMAGE_CHECK_TIMEOUT_SECONDS < 58
+    assert checks.LLM_CHECK_TIMEOUT_SECONDS <= 60
+
+
 def test_blank_optional_models_are_skipped(client, auth, chat_models, image_api):
     body = results(client.post(URL, headers=auth,
                                json={**FULL, "fallback_model": " ", "image_model": ""}))
@@ -297,6 +332,19 @@ def test_short_key_is_rejected_without_echo(client, auth, chat_models, image_api
     assert response.status_code == 422
     assert "short-secret" not in response.text
     assert chat_models["built"] == []
+
+
+def test_debug_switch_reports_fallback_pass_without_calling_ollama(client, auth, chat_models,
+                                                                  image_api, monkeypatch):
+    monkeypatch.setattr(checks, "DEBUG_SKIP_FALLBACK_CHECKS", True)
+    chat_models["behaviour"]["ollama"] = lambda: FakeChat(error=httpx.ConnectError("refused"))
+    body = results(client.post(URL, headers=auth, json=FULL))
+    debug = {"status": "pass", "message": "Debug: fallback model check disabled; not tested."}
+    assert body["fallback_model"] == debug and body["fallback_structured"] == debug
+    assert "ollama" not in {c["provider"] for c in chat_models["built"]}
+    # No fallback model selected still reports "skipped".
+    body = results(client.post(URL, headers=auth, json={**FULL, "fallback_model": ""}))
+    assert body["fallback_model"]["status"] == "skipped"
 
 
 # --------------------------------------------------------------------------- structured output

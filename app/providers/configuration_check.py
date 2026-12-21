@@ -26,14 +26,23 @@ from app.providers.llm_provider import SUPPORTED_PROVIDERS, ProviderError
 logger = logging.getLogger(__name__)
 
 # Upper bounds per check. Image generation is slower than a one-word chat reply.
+# The checks run concurrently and Moodle waits for the whole response, so every
+# limit must stay below the plugin's HTTP timeout (observed: a 58 s test reached
+# Moodle, 120 s tests did not). A slower image then reports "did not respond in
+# time" instead of the whole test failing in Moodle.
 LLM_CHECK_TIMEOUT_SECONDS = 60.0
-IMAGE_CHECK_TIMEOUT_SECONDS = 120.0
+IMAGE_CHECK_TIMEOUT_SECONDS = 45.0
 EMBEDDING_CHECK_TIMEOUT_SECONDS = 60.0
 EMBEDDING_CHECK_TEXT = "configuration test"
 VISION_CHECK_PROMPT = ('Describe this image in five words. Reply with only a JSON object: '
                        '{"description": "<five words>"}')
 
 _PROVIDER_LABELS = {"openai": "OpenAI", "gemini": "Gemini", "ollama": "Ollama"}
+
+# DEBUG ONLY: when True, the Ollama fallback checks send no request and report "pass".
+# The fallback model is NOT tested while this is on. Set back to False before release.
+DEBUG_SKIP_FALLBACK_CHECKS = False
+_DEBUG_FALLBACK_MESSAGE = "Debug: fallback model check disabled; not tested."
 
 
 class CheckResult(TypedDict):
@@ -158,6 +167,8 @@ async def check_fallback_model(settings: Settings, fallback_model: str) -> Check
     """Local fallback: always Ollama, with the administrator's fallback model."""
     if not fallback_model:
         return _result("skipped", "No fallback model is configured.")
+    if DEBUG_SKIP_FALLBACK_CHECKS:
+        return _result("pass", _DEBUG_FALLBACK_MESSAGE)
     return await _check_generation("fallback_model", "ollama", fallback_model, settings,
                                    "Ollama fallback model", "Ollama fallback model is responding.")
 
@@ -166,6 +177,8 @@ async def check_fallback_structured(settings: Settings, fallback_model: str) -> 
     """Local fallback: structured output, since generate_structured can fall back to it."""
     if not fallback_model:
         return _result("skipped", "No fallback model is configured.")
+    if DEBUG_SKIP_FALLBACK_CHECKS:
+        return _result("pass", _DEBUG_FALLBACK_MESSAGE)
     return await _check_generation("fallback_structured", "ollama", fallback_model, settings,
                                    "Ollama fallback model structured output",
                                    "Ollama fallback model returned valid structured output.",
