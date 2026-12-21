@@ -2,8 +2,8 @@
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
-from app.services.flashcards import FlashcardDeck
-from app.services.practice_quiz import PracticeQuiz
+from app.tools.flashcards import FlashcardDeck
+from app.tools.practice_quiz import PracticeQuiz
 
 class ChatHistoryMessage(BaseModel):
     """One earlier turn of the conversation, as sent by Moodle."""
@@ -50,7 +50,7 @@ class ChatRequest(BaseModel):
 
         Ids of removed tools (REMOVED_TOOL_IDS) are dropped silently.
         """
-        from app.prompt_registry import REMOVED_TOOL_IDS, TOOLS
+        from app.prompts.prompt_registry import REMOVED_TOOL_IDS, TOOLS
 
         cleaned = []
         for item in value:

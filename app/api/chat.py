@@ -10,14 +10,16 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, DownloadItem, ImageItem, PendingAction
 from app.security import RequireApiKey
-from app.services import api_usage, llm_provider, pending_actions, retrieval, temp_files
-from app.services import exam_paper as exams
-from app.services import practice_quiz as quizzes
-from app.services import study_sheet as sheets
-from app.services.llm_provider import ProviderError
-from app.services.illustrations import generate_illustration_async
-from app.prompt_registry import get_tool, get_tool_menu
-from app.prompt_router import RouteResult, disabled_message, route_message
+from app.common import pending_actions, temp_files
+from app.providers import api_usage, llm_provider
+from app.retrieval import retrieval
+from app.tools import exam_paper as exams
+from app.tools import practice_quiz as quizzes
+from app.tools import study_sheet as sheets
+from app.providers.llm_provider import ProviderError
+from app.tools.illustrations import generate_illustration_async
+from app.prompts.prompt_registry import get_tool, get_tool_menu
+from app.prompts.prompt_router import RouteResult, disabled_message, route_message
 from app.rag_graph.context import RagContext
 from app.rag_graph.graph import run_rag_graph
 from app.rag_graph.nodes import _aux_messages
@@ -142,7 +144,8 @@ def _sheet_images(placed: list[dict], course_id: int) -> list:
     document is skipped (never an error).
     """
     from app.pdf.study_sheet import SheetImage
-    from app.services import document_images, vector_store
+    from app.ingestion import document_images
+    from app.retrieval import vector_store
 
     images = []
     for figure in placed:

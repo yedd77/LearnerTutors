@@ -266,14 +266,32 @@ def test_vision_check_passes_and_fails_safely(monkeypatch, configure):
     configure(OPENAI_API_KEY="sk-test-" + "a" * 30, **VISION_ON)
     from app.config import get_settings
     settings = get_settings()
-    monkeypatch.setattr(llm, "describe_image", lambda *args, **kwargs: "A red square.")
-    assert asyncio.run(checks.check_vision(settings))["status"] == "pass"
+    modes: list = []
+
+    def describing(*args, json_mode=False, **kwargs):
+        modes.append(json_mode)
+        return '```json\n{"description": "A red square on white"}\n```'
+    monkeypatch.setattr(llm, "describe_image", describing)
+    assert asyncio.run(checks.check_vision(settings)) == {
+        "status": "pass", "message": "Vision model described a test image as JSON."}
+    assert modes == [True]          # the same JSON mode document image analysis uses
 
     def failing(*args, **kwargs):
         raise ProviderError("openai returned HTTP 404: secret body", public_message="x")
     monkeypatch.setattr(llm, "describe_image", failing)
     result = asyncio.run(checks.check_vision(settings))
     assert result["status"] == "fail" and "secret body" not in result["message"]
+
+
+def test_vision_check_fails_when_the_reply_is_not_json(monkeypatch, configure):
+    """A model that only answers in prose would fail at indexing, so it fails here."""
+    configure(OPENAI_API_KEY="sk-test-" + "a" * 30, **VISION_ON)
+    from app.config import get_settings
+    settings = get_settings()
+    for reply in ("A red square.", '{"caption": "A red square"}'):
+        monkeypatch.setattr(llm, "describe_image", lambda *args, _r=reply, **kwargs: _r)
+        assert asyncio.run(checks.check_vision(settings)) == {
+            "status": "fail", "message": "Vision (OpenAI) did not return valid JSON for an image."}
 
 
 def test_vision_check_reports_a_missing_key(configure):

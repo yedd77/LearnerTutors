@@ -72,12 +72,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import app.api.admin as admin_module  # noqa: E402
 import app.config as config_module  # noqa: E402
-import app.services.document_images as document_images_module  # noqa: E402
-import app.services.illustrations as illustrations_module  # noqa: E402
-import app.services.temp_files as temp_files_module  # noqa: E402
-import app.services.exam_blueprint as exam_blueprint_module  # noqa: E402
-import app.services.index_jobs as index_jobs_module  # noqa: E402
-import app.services.vector_store as vector_store  # noqa: E402
+import app.ingestion.document_images as document_images_module  # noqa: E402
+import app.tools.illustrations as illustrations_module  # noqa: E402
+import app.common.temp_files as temp_files_module  # noqa: E402
+import app.tools.exam_blueprint as exam_blueprint_module  # noqa: E402
+import app.ingestion.index_jobs as index_jobs_module  # noqa: E402
+import app.retrieval.vector_store as vector_store  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
 
 # Captured at import so teardown still works when a test monkeypatches get_collection.
@@ -141,7 +141,7 @@ def isolated_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(index_jobs_module, "JOB_ROOT", tmp_path / "index_jobs")
     index_jobs_module.reset_for_tests()
     reset_settings_cache()
-    from app.services import figure_relevance
+    from app.retrieval import figure_relevance
     figure_relevance.clear_cache()
     figure_relevance.reset_metrics()
     yield runtime_path
@@ -221,7 +221,7 @@ def auth() -> dict[str, str]:
 @pytest.fixture
 def stub_generation(monkeypatch):
     """Replace chat generation. Records every call; set `.error` to simulate failure."""
-    import app.services.llm_provider as llm_provider
+    import app.providers.llm_provider as llm_provider
 
     class Stub:
         def __init__(self):
@@ -292,8 +292,8 @@ def figure_judge(monkeypatch):
     the judged figure's details wins. ``.error`` makes every judgement fail.
     ``.calls`` records each call (``prompt``, ``figure``).
     """
-    import app.services.figure_relevance as figure_relevance
-    import app.services.llm_provider as llm_provider
+    import app.retrieval.figure_relevance as figure_relevance
+    import app.providers.llm_provider as llm_provider
 
     class Judge:
         def __init__(self):

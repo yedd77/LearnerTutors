@@ -32,8 +32,8 @@ from app.config import (
     RUNTIME_CONFIG_PATH, Settings, encrypt_provider_secret, get_settings, reload_settings,
 )
 from app.security import RequireApiKey
-from app.services.configuration_check import run_configuration_checks
-from app.services.embedding_provider import chat_key_reuse_error
+from app.providers.configuration_check import run_configuration_checks
+from app.providers.embedding_provider import chat_key_reuse_error
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[RequireApiKey])
 _config_lock = threading.Lock()

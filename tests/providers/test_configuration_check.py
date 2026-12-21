@@ -27,11 +27,18 @@ FULL = {
 }
 
 
-class FakeChat:
-    """Stand-in LangChain chat model; ``error`` is raised instead of replying."""
+STRUCTURED_OK = {"word": "OK", "number": 7}
 
-    def __init__(self, error=None, reply="OK", delay=0.0):
-        self.error, self.reply, self.delay = error, reply, delay
+
+class FakeChat:
+    """Stand-in LangChain chat model; ``error`` is raised instead of replying.
+
+    ``structured`` is what ``with_structured_output`` returns (an exception is
+    raised instead); ``reply`` is the plain or JSON-mode text.
+    """
+
+    def __init__(self, error=None, reply="OK", delay=0.0, structured=STRUCTURED_OK):
+        self.error, self.reply, self.delay, self.structured = error, reply, delay, structured
 
     async def ainvoke(self, messages):
         from langchain_core.messages import AIMessage
@@ -41,6 +48,25 @@ class FakeChat:
         if self.error is not None:
             raise self.error
         return AIMessage(content=self.reply)
+
+    def with_structured_output(self, schema):
+        return FakeStructured(self)
+
+
+class FakeStructured:
+    """``FakeChat.with_structured_output``: same delay and error, then ``structured``."""
+
+    def __init__(self, chat):
+        self.chat = chat
+
+    async def ainvoke(self, messages):
+        if self.chat.delay:
+            await asyncio.sleep(self.chat.delay)
+        if self.chat.error is not None:
+            raise self.chat.error
+        if isinstance(self.chat.structured, BaseException):
+            raise self.chat.structured
+        return self.chat.structured
 
 
 def openai_status_error(status: int, body: str = '{"error":"nope"}'):
@@ -58,7 +84,8 @@ def chat_models(monkeypatch):
     behaviour = {"openai": FakeChat, "gemini": FakeChat, "ollama": FakeChat}
 
     def fake_chat_model(provider, model, *, json_mode=False, settings=None):
-        built.append({"provider": provider, "model": model, "settings": settings})
+        built.append({"provider": provider, "model": model, "settings": settings,
+                      "json_mode": json_mode})
         return behaviour[provider]()
 
     monkeypatch.setattr(llm, "_chat_model", fake_chat_model)
@@ -111,7 +138,11 @@ def test_all_checks_pass(client, auth, chat_models, image_api):
     assert body == {
         "authentication": {"status": "pass", "message": "Backend accepted the API key."},
         "llm": {"status": "pass", "message": "Main LLM is responding."},
+        "llm_structured": {"status": "pass",
+                           "message": "Main LLM returned valid structured output."},
         "fallback_model": {"status": "pass", "message": "Ollama fallback model is responding."},
+        "fallback_structured": {"status": "pass",
+                                "message": "Ollama fallback model returned valid structured output."},
         "image_generation": {"status": "pass", "message": "Image generation is working."},
         "embedding": {"status": "skipped", "message": "Embedding check not requested."},
         "vision": {"status": "skipped", "message": "No vision model is configured."},
@@ -197,6 +228,8 @@ def test_blank_optional_models_are_skipped(client, auth, chat_models, image_api)
                                json={**FULL, "fallback_model": " ", "image_model": ""}))
     assert body["fallback_model"] == {"status": "skipped",
                                       "message": "No fallback model is configured."}
+    assert body["fallback_structured"] == {"status": "skipped",
+                                           "message": "No fallback model is configured."}
     assert body["image_generation"] == {"status": "skipped",
                                         "message": "No image generation model is configured."}
     assert body["llm"]["status"] == "pass"
@@ -263,6 +296,69 @@ def test_short_key_is_rejected_without_echo(client, auth, chat_models, image_api
     response = client.post(URL, headers=auth, json={**FULL, "gemini_api_key": "short-secret"})
     assert response.status_code == 422
     assert "short-secret" not in response.text
+    assert chat_models["built"] == []
+
+
+# --------------------------------------------------------------------------- structured output
+def test_structured_check_falls_back_to_json_mode(client, auth, chat_models, image_api):
+    """No native structured output (e.g. no tool calling): JSON mode still passes."""
+    chat_models["behaviour"]["openai"] = lambda: FakeChat(
+        structured=ValueError("tool calling not supported"), reply='{"word": "OK", "number": 7}')
+    body = results(client.post(URL, headers=auth, json=FULL))
+    assert body["llm_structured"]["status"] == "pass"
+    modes = [c["json_mode"] for c in chat_models["built"] if c["provider"] == "openai"]
+    assert True in modes
+
+
+def test_structured_check_fails_on_malformed_json(client, auth, chat_models, image_api):
+    """Plain text works, but neither native nor JSON mode gives a valid object."""
+    chat_models["behaviour"]["ollama"] = lambda: FakeChat(
+        structured=ValueError("tool calling not supported"), reply="Sure! word=OK number=7")
+    body = results(client.post(URL, headers=auth, json=FULL))
+    assert body["fallback_model"]["status"] == "pass"
+    assert body["fallback_structured"] == {
+        "status": "fail",
+        "message": "Ollama fallback model structured output did not return valid "
+                   "structured output (JSON).",
+    }
+    assert body["llm_structured"]["status"] == "pass"
+
+
+def test_structured_check_wrong_shape_fails(client, auth, chat_models, image_api):
+    chat_models["behaviour"]["openai"] = lambda: FakeChat(
+        structured=ValueError("no tools"), reply='{"word": "OK"}')
+    body = results(client.post(URL, headers=auth, json=FULL))
+    assert body["llm_structured"]["status"] == "fail"
+    assert "valid structured output" in body["llm_structured"]["message"]
+
+
+def test_structured_check_http_failure_is_safe(client, auth, chat_models, image_api):
+    chat_models["behaviour"]["openai"] = lambda: FakeChat(
+        structured=openai_status_error(401, "raw provider detail"))
+    body = results(client.post(URL, headers=auth, json=FULL))
+    assert body["llm"]["status"] == "pass"
+    assert body["llm_structured"] == {
+        "status": "fail",
+        "message": "Main LLM structured output (OpenAI) rejected the API key (HTTP 401)."}
+    # 401 cannot be fixed by JSON mode, so no second attempt is made.
+    assert [c["json_mode"] for c in chat_models["built"] if c["provider"] == "openai"
+            ].count(True) == 0
+
+
+def test_structured_check_uses_unsaved_settings(client, auth, chat_models, image_api):
+    client.post(URL, headers=auth, json=FULL)
+    structured_calls = [c for c in chat_models["built"] if c["provider"] == "openai"]
+    assert len(structured_calls) == 2       # plain + structured
+    assert all(c["settings"] is not None and c["settings"].openai_api_key == OPENAI_KEY
+               for c in structured_calls)
+
+
+def test_structured_check_missing_key_fails_without_network(client, auth, chat_models,
+                                                            image_api):
+    body = results(client.post(URL, headers=auth, json={
+        "llm_provider": "gemini", "llm_model": "gemini-test"}))
+    assert body["llm_structured"] == {"status": "fail",
+                                      "message": "No Gemini API key is configured."}
     assert chat_models["built"] == []
 
 

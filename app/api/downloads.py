@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from app.security import RequireApiKey
-from app.services import temp_files
+from app.common import temp_files
 
 router = APIRouter(prefix="/generated-files", tags=["generated-files"],
                    dependencies=[RequireApiKey])

@@ -43,7 +43,7 @@ import time
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from app.prompt_router import RouteResult
+from app.prompts.prompt_router import RouteResult
 from app.rag_graph import nodes
 from app.rag_graph.context import RagContext
 from app.rag_graph.state import RagState

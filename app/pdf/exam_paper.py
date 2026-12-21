@@ -24,7 +24,7 @@ from app.pdf import components as ui
 from app.pdf.study_sheet import RenderResult, sources_text
 from app.pdf.theme import DEFAULT_THEME, Theme
 from app.schemas import SourceItem
-from app.services.exam_paper import ExamPaper, ExamQuestion, ExamSection
+from app.tools.exam_paper import ExamPaper, ExamQuestion, ExamSection
 
 logger = logging.getLogger(__name__)
 

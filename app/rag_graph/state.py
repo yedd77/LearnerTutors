@@ -2,7 +2,7 @@
 import operator
 from typing import Annotated, Any, Literal, TypedDict
 
-from app.prompt_router import RouteResult
+from app.prompts.prompt_router import RouteResult
 from app.schemas import SourceItem
 
 

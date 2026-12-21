@@ -16,22 +16,23 @@ from app.config import get_settings
 from app.schemas import DeleteResponse, ExamBlueprintSummary, IndexJobResponse, IndexResponse
 from app.security import RequireApiKey
 from app.api import document_images as images_api
-from app.services import api_usage, document_images, figure_recovery, image_descriptions
-from app.services import exam_blueprint as blueprints
-from app.services import index_jobs
-from app.services.chunker import chunk_sections
-from app.services.document_parser import (
+from app.providers import api_usage
+from app.ingestion import document_images, figure_recovery, image_descriptions
+from app.tools import exam_blueprint as blueprints
+from app.ingestion import index_jobs
+from app.ingestion.chunker import chunk_sections
+from app.ingestion.document_parser import (
     SUPPORTED_EXTENSIONS,
     DocumentParseError,
     extract_document,
     extract_sections,
 )
-from app.services.suggestion_generator import (
+from app.tools.suggestion_generator import (
     generate_document_suggestions,
     generate_one_document_suggestion,
 )
-from app.services.llm_provider import ProviderError
-from app.services.vector_store import (
+from app.providers.llm_provider import ProviderError
+from app.retrieval.vector_store import (
     DocumentCourseConflictError,
     delete_document,
     delete_image_records,

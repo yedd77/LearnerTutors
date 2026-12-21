@@ -36,7 +36,7 @@ async def warm_vector_store():
     started = time.perf_counter()
     request_logger.info("startup.vector_store.start")
     try:
-        from app.services.vector_store import get_collection
+        from app.retrieval.vector_store import get_collection
 
         collection = await asyncio.to_thread(get_collection)
         count = await asyncio.to_thread(collection.count)
@@ -61,8 +61,8 @@ async def warm_vector_store():
 async def sweep_generated_files():
     """Delete expired temporary files (study sheet PDFs) and finished indexing job
     records now and then every few minutes."""
-    from app.services import index_jobs
-    from app.services.temp_files import cleanup_expired
+    from app.ingestion import index_jobs
+    from app.common.temp_files import cleanup_expired
 
     while True:
         try:
@@ -81,7 +81,7 @@ async def lifespan(_app: FastAPI):
     """Warm up Chroma before serving traffic, sweep expired generated files in the
     background, and stop the sweeper and the retrieval thread pool on shutdown.
     Indexing jobs a previous process left unfinished are marked failed."""
-    from app.services import index_jobs
+    from app.ingestion import index_jobs
 
     await warm_vector_store()
     try:
@@ -95,7 +95,7 @@ async def lifespan(_app: FastAPI):
         await sweeper
     except asyncio.CancelledError:
         pass
-    from app.services.retrieval import shutdown_retrieval_executor
+    from app.retrieval.retrieval import shutdown_retrieval_executor
 
     stopped = shutdown_retrieval_executor()
     request_logger.info("shutdown.retrieval_executor stopped=%s", stopped)
@@ -171,7 +171,7 @@ def health():
 def ready():
     """Readiness check: Chroma opens and reports its chunk count, otherwise 503."""
     try:
-        from app.services.vector_store import get_collection
+        from app.retrieval.vector_store import get_collection
 
         collection = get_collection()
         return {"status": "ready", "indexed_chunks": collection.count()}

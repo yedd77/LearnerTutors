@@ -19,12 +19,13 @@ from langchain_core.messages import AIMessage
 from PIL import Image, ImageDraw
 import pytest
 
-import app.services.llm_provider as llm
-from app.services import document_images as images_service
-from app.services import image_descriptions, index_jobs, vector_store
-from test_document_images import png, upload
-from test_image_descriptions import UNDERSTANDING, VISION_ON, vision  # noqa: F401  (fixtures)
-from test_index_jobs import wait_done
+import app.providers.llm_provider as llm
+from app.ingestion import document_images as images_service
+from app.ingestion import image_descriptions, index_jobs
+from app.retrieval import vector_store
+from support.documents import png, upload
+from support.vision import UNDERSTANDING, VISION_ON, vision  # noqa: F401  (fixtures)
+from support.jobs import wait_done
 
 VISION_LATENCY = 0.12
 EMBED_LATENCY = 0.05

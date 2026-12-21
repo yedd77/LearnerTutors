@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Query
 from fastapi.responses import FileResponse
 
-from app.services.illustrations import serve_illustration
+from app.tools.illustrations import serve_illustration
 
 router = APIRouter(prefix="/illustrations", tags=["illustrations"])
 

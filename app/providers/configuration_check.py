@@ -14,8 +14,10 @@ import logging
 from typing import Literal, TypedDict
 
 import requests
+from pydantic import BaseModel, ValidationError
 
 from app.config import EMBEDDING_PROVIDERS, Settings
+from app.ingestion.image_descriptions import parse_json
 from app.providers import embedding_provider, llm_provider
 from app.tools import illustrations
 from app.providers.embedding_provider import EmbeddingError
@@ -28,6 +30,8 @@ LLM_CHECK_TIMEOUT_SECONDS = 60.0
 IMAGE_CHECK_TIMEOUT_SECONDS = 120.0
 EMBEDDING_CHECK_TIMEOUT_SECONDS = 60.0
 EMBEDDING_CHECK_TEXT = "configuration test"
+VISION_CHECK_PROMPT = ('Describe this image in five words. Reply with only a JSON object: '
+                       '{"description": "<five words>"}')
 
 _PROVIDER_LABELS = {"openai": "OpenAI", "gemini": "Gemini", "ollama": "Ollama"}
 
@@ -36,6 +40,17 @@ class CheckResult(TypedDict):
     """Outcome of one check, as returned to Moodle."""
     status: Literal["pass", "fail", "skipped"]
     message: str
+
+
+class _StructuredCheck(BaseModel):
+    """Tiny schema for the structured-output checks; only its shape is validated."""
+    word: str
+    number: int
+
+
+class _VisionCheck(BaseModel):
+    """Tiny schema for the vision JSON check; only its shape is validated."""
+    description: str
 
 
 def _result(status: Literal["pass", "fail", "skipped"], message: str) -> CheckResult:
@@ -88,8 +103,13 @@ def _missing_key_message(provider: str, settings: Settings) -> str | None:
 
 
 async def _check_generation(check: str, provider: str, model: str, settings: Settings,
-                            label: str, success: str) -> CheckResult:
-    """Validate the selection, then send one tiny prompt within the check timeout."""
+                            label: str, success: str, *, structured: bool = False) -> CheckResult:
+    """Validate the selection, then send one tiny prompt within the check timeout.
+
+    ``structured`` asks for a ``_StructuredCheck`` object through the same path as
+    ``generate_structured`` (native structured output, then JSON mode), which the
+    classifier, RAG graph nodes and the exam/quiz/flashcards/notes tools rely on.
+    """
     if provider not in SUPPORTED_PROVIDERS:
         return _result("fail", f"Unsupported chat provider: {provider}.")
     if not model:
@@ -97,15 +117,22 @@ async def _check_generation(check: str, provider: str, model: str, settings: Set
     missing = _missing_key_message(provider, settings)
     if missing:
         return _result("fail", missing)
+    if structured:
+        call = llm_provider.check_structured(provider, model, settings, _StructuredCheck)
+        empty = llm_provider._STRUCTURED.empty
+    else:
+        call = llm_provider.check_generation(provider, model, settings)
+        empty = llm_provider._GENERATION.empty
     try:
-        await asyncio.wait_for(llm_provider.check_generation(provider, model, settings),
-                               LLM_CHECK_TIMEOUT_SECONDS)
+        await asyncio.wait_for(call, LLM_CHECK_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # ProviderError, TimeoutError or anything unexpected
         _log_failure(check, exc, settings)
-        if isinstance(exc, ProviderError) and str(exc).endswith(llm_provider._GENERATION.empty):
+        if isinstance(exc, ProviderError) and str(exc).endswith(empty):
             return _result("fail", f"{label} returned an empty response.")
+        if isinstance(exc, ProviderError) and "malformed structured output" in str(exc):
+            return _result("fail", f"{label} did not return valid structured output (JSON).")
         return _result("fail", _failure_message(exc, label))
     return _result("pass", success)
 
@@ -118,12 +145,31 @@ async def check_llm(settings: Settings) -> CheckResult:
                                    label, "Main LLM is responding.")
 
 
+async def check_llm_structured(settings: Settings) -> CheckResult:
+    """Main chat model: structured output (classification, graph nodes, generation tools)."""
+    provider = (settings.llm_provider or "").lower()
+    label = f"Main LLM structured output ({_PROVIDER_LABELS.get(provider, provider)})"
+    return await _check_generation("llm_structured", provider, settings.llm_model.strip(),
+                                   settings, label, "Main LLM returned valid structured output.",
+                                   structured=True)
+
+
 async def check_fallback_model(settings: Settings, fallback_model: str) -> CheckResult:
     """Local fallback: always Ollama, with the administrator's fallback model."""
     if not fallback_model:
         return _result("skipped", "No fallback model is configured.")
     return await _check_generation("fallback_model", "ollama", fallback_model, settings,
                                    "Ollama fallback model", "Ollama fallback model is responding.")
+
+
+async def check_fallback_structured(settings: Settings, fallback_model: str) -> CheckResult:
+    """Local fallback: structured output, since generate_structured can fall back to it."""
+    if not fallback_model:
+        return _result("skipped", "No fallback model is configured.")
+    return await _check_generation("fallback_structured", "ollama", fallback_model, settings,
+                                   "Ollama fallback model structured output",
+                                   "Ollama fallback model returned valid structured output.",
+                                   structured=True)
 
 
 async def check_image_generation(settings: Settings) -> CheckResult:
@@ -211,7 +257,11 @@ def _vision_check_image() -> bytes:
 
 
 async def check_vision(settings: Settings) -> CheckResult:
-    """Vision model: describe one small image and expect a non-empty reply."""
+    """Vision model: describe one small image as JSON, as document image analysis does.
+
+    Indexing calls ``describe_image`` with ``json_mode=True`` and validates the
+    reply, so a model that only answers in prose fails here rather than at indexing.
+    """
     provider = (settings.vision_provider or "").lower()
     model = settings.vision_model.strip()
     if not provider or not model:
@@ -224,11 +274,11 @@ async def check_vision(settings: Settings) -> CheckResult:
                                "for the vision model.")
     try:
         # The thread cannot be cancelled; on timeout it finishes in the background.
-        await asyncio.wait_for(
+        text = await asyncio.wait_for(
             # The test image is drawn in the thread too (importing PIL blocks).
             asyncio.to_thread(lambda: llm_provider.describe_image(
-                _vision_check_image(), "Describe this image in five words.",
-                provider, model, settings)),
+                _vision_check_image(), VISION_CHECK_PROMPT,
+                provider, model, settings, json_mode=True)),
             LLM_CHECK_TIMEOUT_SECONDS,
         )
     except asyncio.CancelledError:
@@ -238,7 +288,12 @@ async def check_vision(settings: Settings) -> CheckResult:
         if isinstance(exc, ProviderError) and str(exc).endswith(llm_provider._GENERATION.empty):
             return _result("fail", f"{label} returned an empty response.")
         return _result("fail", _failure_message(exc, label))
-    return _result("pass", "Vision model described a test image.")
+    try:
+        parse_json(text, _VisionCheck)
+    except (ValueError, ValidationError) as exc:
+        _log_failure("vision", exc, settings)
+        return _result("fail", f"{label} did not return valid JSON for an image.")
+    return _result("pass", "Vision model described a test image as JSON.")
 
 
 async def run_configuration_checks(settings: Settings, fallback_model: str,
@@ -247,10 +302,13 @@ async def run_configuration_checks(settings: Settings, fallback_model: str,
 
     An unexpected error in one check becomes that check's ``fail`` result.
     """
-    names = ("llm", "fallback_model", "image_generation", "embedding", "vision")
+    names = ("llm", "llm_structured", "fallback_model", "fallback_structured",
+             "image_generation", "embedding", "vision")
     outcomes = await asyncio.gather(
         check_llm(settings),
+        check_llm_structured(settings),
         check_fallback_model(settings, fallback_model),
+        check_fallback_structured(settings, fallback_model),
         check_image_generation(settings),
         check_embedding(settings, test_embedding),
         check_vision(settings),

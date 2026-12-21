@@ -1,5 +1,5 @@
 """Plain helpers shared by test modules (importable as `helpers`)."""
-from app.services.vector_store import get_collection, index_document
+from app.retrieval.vector_store import get_collection, index_document
 
 
 def chat_body(question: str, course_id: int = 1, user_id: int = 10, **extra) -> dict:

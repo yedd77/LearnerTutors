@@ -9,17 +9,19 @@ from langgraph.runtime import Runtime
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings, get_settings
-from app.prompt_builder import _fill, _read_prompt
-from app.prompt_registry import PROMPT_DIR
+from app.prompts.prompt_builder import _fill, _read_prompt
+from app.prompts.prompt_registry import PROMPT_DIR
 from app.rag_graph.context import RagContext
 from app.rag_graph.state import RagState
-from app.services import api_usage, document_images, figure_relevance, llm_provider, retrieval, vector_store
-from app.services import exam_blueprint as blueprints
-from app.services import exam_paper as exams
-from app.services import flashcards as decks
-from app.services import notes_material
-from app.services import practice_quiz as quizzes
-from app.services import study_sheet as sheets
+from app.providers import api_usage, llm_provider
+from app.ingestion import document_images
+from app.retrieval import figure_relevance, retrieval, vector_store
+from app.tools import exam_blueprint as blueprints
+from app.tools import exam_paper as exams
+from app.tools import flashcards as decks
+from app.tools import notes_material
+from app.tools import practice_quiz as quizzes
+from app.tools import study_sheet as sheets
 
 logger = logging.getLogger("app.rag_graph")
 chat_logger = logging.getLogger("app.api.chat")  # keep the existing chat.* log events

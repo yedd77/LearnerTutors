@@ -405,14 +405,15 @@ _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
 async def _structured_once(provider: str, model: str, messages: list[dict[str, str]],
-                           schema: type[SchemaT]) -> SchemaT:
+                           schema: type[SchemaT], settings: Settings | None = None) -> SchemaT:
     """One structured-output attempt: native structured output, then a JSON-mode fallback.
 
     The fallback is skipped for 401/403/404/429 errors, where retrying cannot help.
+    ``settings`` overrides ``get_settings()`` (used to test unsaved configuration).
     """
     lc_messages = _to_lc_messages(messages, provider)
     try:
-        result = await _ainvoke(provider, model, lc_messages, schema=schema)
+        result = await _ainvoke(provider, model, lc_messages, schema=schema, settings=settings)
         if isinstance(result, schema):
             return result
         if isinstance(result, dict):
@@ -437,7 +438,7 @@ async def _structured_once(provider: str, model: str, messages: list[dict[str, s
     )
     fallback = _to_lc_messages([{"role": "system", "content": instruction}, *messages], provider)
     try:
-        result = await _ainvoke(provider, model, fallback, json_mode=True)
+        result = await _ainvoke(provider, model, fallback, json_mode=True, settings=settings)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -503,6 +504,26 @@ async def check_generation(provider: str, model: str, settings: Settings) -> str
         raise
     except Exception as exc:
         raise _langchain_error(exc, provider, _GENERATION) from exc
+
+
+async def check_structured(provider: str, model: str, settings: Settings,
+                           schema: type[SchemaT]) -> SchemaT:
+    """Ask ``provider``/``model`` for one tiny ``schema`` object using ``settings``.
+
+    Used by the admin configuration test. It runs the same path as
+    ``generate_structured`` (native structured output, then JSON mode), without
+    a fallback model. Failures are raised as ProviderError; the caller validates
+    the provider, model and key before calling this.
+    """
+    messages = [{"role": "user", "content": "Fill in the fields: word is OK and number is 7."}]
+    try:
+        return await _structured_once(provider, model, messages, schema, settings)
+    except asyncio.CancelledError:
+        raise
+    except ProviderError:
+        raise
+    except Exception as exc:
+        raise _langchain_error(exc, provider, _STRUCTURED) from exc
 
 
 def vision_api_key(provider: str, settings: Settings) -> str:

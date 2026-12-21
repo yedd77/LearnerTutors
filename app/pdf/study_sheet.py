@@ -41,7 +41,7 @@ from reportlab.platypus import (BaseDocTemplate, Frame, FrameBreak, Image, NextP
 from app.pdf import components as ui
 from app.pdf.theme import DEFAULT_THEME, Theme
 from app.schemas import SourceItem
-from app.services.study_sheet import StudySheet
+from app.tools.study_sheet import StudySheet
 
 logger = logging.getLogger(__name__)
 

@@ -22,8 +22,9 @@ from fastapi.responses import FileResponse
 
 from app.schemas import IndexJobResponse
 from app.security import RequireApiKey
-from app.services import (api_usage, document_images, figure_relevance, image_descriptions, index_jobs,
-                          vector_store)
+from app.providers import api_usage
+from app.ingestion import document_images, image_descriptions, index_jobs
+from app.retrieval import figure_relevance, vector_store
 
 router = APIRouter(prefix="/document-images", tags=["document-images"],
                    dependencies=[RequireApiKey])

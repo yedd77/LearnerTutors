@@ -90,6 +90,24 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 All `/api/v1/*` routes require the `X-RAG-API-Key: <RAG_API_KEY>` header. Supported upload formats are PDF, DOCX, PPTX, TXT and Markdown. Scanned PDFs are read only when `PDF_OCR_ENABLED=true` and Tesseract (with the language data for `PDF_OCR_LANGUAGE`) is installed on the server.
 
+## Project layout
+
+```text
+app/
+  main.py, config.py, security.py, schemas.py   FastAPI app, settings, API-key auth, request/response models
+  api/          HTTP routes (chat, documents, document images, admin, downloads, illustrations)
+  rag_graph/    LangGraph chat workflow (state, nodes, graph)
+  prompts/      prompt templates (core/, graph/, tools/ .md files) and the code that loads, routes and builds them
+  providers/    LLM and embedding clients, configuration checks, API usage tracking
+  ingestion/    parsing, chunking, document images and vision descriptions, background index jobs
+  retrieval/    ChromaDB vector store, keyword index, retrieval and figure relevance
+  tools/        learning tools: study sheets/notes, quizzes, flashcards, exams, illustrations, suggestions
+  pdf/          PDF rendering for study sheets and exam papers
+  common/       small shared helpers (temporary files, math text, pending chat actions)
+tests/          mirrors app/ (api/, ingestion/, retrieval/, ...); shared helpers and fixtures in tests/support/
+eval/           RAGAS evaluation and regression scripts
+```
+
 ## Test
 
 ```bash
