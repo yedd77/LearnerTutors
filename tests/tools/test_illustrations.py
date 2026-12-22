@@ -1,3 +1,4 @@
+import os
 import re
 import time
 import uuid
@@ -29,8 +30,46 @@ def test_valid_signed_url_serves_the_image_without_an_api_key(client):
 def test_url_shape_and_expiry_window():
     image_id, expires, _ = parts(stored_url())
     remaining = int(expires) - int(time.time())
-    assert 0 < remaining <= illustrations.IMAGE_TTL
+    assert 0 < remaining <= illustrations.image_ttl_seconds()
     assert (illustrations.IMAGE_DIR / f"{image_id}.png").read_bytes() == PNG
+
+
+def test_links_last_60_minutes_by_default():
+    assert illustrations.image_ttl_seconds() == 3600
+    _, expires, _ = parts(stored_url())
+    assert 3590 <= int(expires) - int(time.time()) <= 3600
+
+
+def test_ttl_follows_the_setting_with_a_one_minute_floor(configure):
+    configure(ILLUSTRATION_TTL_MINUTES="5")
+    assert illustrations.image_ttl_seconds() == 300
+    configure(ILLUSTRATION_TTL_MINUTES="0")
+    assert illustrations.image_ttl_seconds() == 60
+
+
+def test_cleanup_deletes_only_illustrations_older_than_the_ttl():
+    old_id, _, _ = parts(stored_url())
+    new_id, _, _ = parts(stored_url())
+    old_path = illustrations.IMAGE_DIR / f"{old_id}.png"
+    new_path = illustrations.IMAGE_DIR / f"{new_id}.png"
+    stale = time.time() - 61 * 60
+    os.utime(old_path, (stale, stale))
+
+    assert illustrations.cleanup_expired() == 1
+    assert not old_path.exists()
+    assert new_path.read_bytes() == PNG
+
+
+def test_cleanup_without_an_image_folder_is_a_no_op():
+    assert not illustrations.IMAGE_DIR.exists()
+    assert illustrations.cleanup_expired() == 0
+
+
+def test_expired_and_cleaned_image_is_no_longer_served(client):
+    url = stored_url()
+    image_id, _, _ = parts(url)
+    assert illustrations.cleanup_expired(now=time.time() + 61 * 60) == 1
+    assert client.get(url).status_code == 404
 
 
 def test_signature_depends_on_the_server_secret(configure):
@@ -71,7 +110,7 @@ def test_expired_link_is_rejected_even_with_a_valid_signature(client):
 
 def test_implausibly_distant_expiry_is_rejected(client):
     image_id, _, _ = parts(stored_url())
-    far = int(time.time()) + illustrations.IMAGE_TTL + 10_000
+    far = int(time.time()) + illustrations.image_ttl_seconds() + 10_000
     signature = illustrations._signature(image_id, far)
     assert client.get(f"/api/v1/illustrations/{image_id}?expires={far}&signature={signature}").status_code == 403
 

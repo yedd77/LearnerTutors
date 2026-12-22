@@ -186,6 +186,7 @@ class Settings(BaseSettings):
     # this many minutes. Expired files are swept every generated_files_cleanup_seconds.
     study_sheet_ttl_minutes: int = 60
     exam_paper_ttl_minutes: int = 60
+    illustration_ttl_minutes: int = 60
     generated_files_cleanup_seconds: int = 300
     # How long a "widen the search?" confirmation stays valid.
     pending_action_ttl_minutes: int = 30

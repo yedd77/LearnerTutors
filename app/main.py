@@ -59,16 +59,21 @@ async def warm_vector_store():
 
 
 async def sweep_generated_files():
-    """Delete expired temporary files (study sheet PDFs) and finished indexing job
-    records now and then every few minutes."""
+    """Delete expired temporary files (study sheet PDFs), /explain illustrations and
+    finished indexing job records now and then every few minutes."""
     from app.ingestion import index_jobs
     from app.common.temp_files import cleanup_expired
+    from app.tools import illustrations as illustration_store
 
     while True:
         try:
             await asyncio.to_thread(cleanup_expired)
         except Exception:
             request_logger.exception("generated_files.cleanup_failed")
+        try:
+            await asyncio.to_thread(illustration_store.cleanup_expired)
+        except Exception:
+            request_logger.exception("illustrations.cleanup_failed")
         try:
             await asyncio.to_thread(index_jobs.cleanup_expired)
         except Exception:

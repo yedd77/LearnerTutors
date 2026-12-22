@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -17,7 +18,35 @@ from app.providers import api_usage
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE_DIR = ROOT / "storage" / "illustrations"
-IMAGE_TTL = 60 * 60 * 24 * 365
+
+logger = logging.getLogger(__name__)
+
+
+def image_ttl_seconds() -> int:
+    """How long an illustration (file and link) lives: ILLUSTRATION_TTL_MINUTES, at least a minute."""
+    return max(60, get_settings().illustration_ttl_minutes * 60)
+
+
+def cleanup_expired(now: float | None = None) -> int:
+    """Delete stored illustrations older than the TTL; return how many were removed.
+
+    Age is the PNG's modification time, which _store_image sets when it writes it.
+    """
+    if not IMAGE_DIR.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    ttl = image_ttl_seconds()
+    removed = 0
+    for path in IMAGE_DIR.glob("*.png"):
+        try:
+            if now - path.stat().st_mtime > ttl:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue                      # removed meanwhile or locked; the next sweep retries
+    if removed:
+        logger.info("illustration.cleanup removed=%s", removed)
+    return removed
 
 
 def _signature(image_id: str, expires: int) -> str:
@@ -175,13 +204,13 @@ def check_image_generation(settings: Any) -> int:
 
 
 def _store_image(image_bytes: bytes) -> str:
-    """Save the PNG under a random ID and return a signed URL valid for IMAGE_TTL seconds."""
+    """Save the PNG under a random ID and return a signed URL valid for image_ttl_seconds()."""
     if not image_bytes:
         raise RuntimeError("Image provider returned an empty image.")
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
     image_id = uuid.uuid4().hex
     (IMAGE_DIR / f"{image_id}.png").write_bytes(image_bytes)
-    expires = int(time.time()) + IMAGE_TTL
+    expires = int(time.time()) + image_ttl_seconds()
     signature = _signature(image_id, expires)
     return f"/api/v1/illustrations/{image_id}?expires={expires}&signature={signature}"
 
@@ -196,7 +225,7 @@ def serve_illustration(image_id: str, expires: int, signature: str) -> FileRespo
     if len(image_id) != 32 or any(c not in "0123456789abcdef" for c in image_id):
         raise HTTPException(404, "Illustration not found.")
     now = int(time.time())
-    if expires < now or expires > now + IMAGE_TTL + 60:
+    if expires < now or expires > now + image_ttl_seconds() + 60:
         raise HTTPException(403, "Illustration link expired.")
     expected = _signature(image_id, expires)
     if not hmac.compare_digest(signature, expected):
