@@ -698,7 +698,7 @@ def toggle_retrieval(
         logger.exception("Retrieval toggle failed for document %s in course %s: %s", document_id, course_id, exc)
         raise HTTPException(
             500,
-            f"Failed to update retrieval setting: {exc}",
+            f"Failed to update retrieval setting. Please try again later",
         ) from exc
     if count == 0 and not is_paper:
         raise HTTPException(404, "Document not found in this course.")
