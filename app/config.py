@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_embed_model: str = "gemini-embedding-001"
     gemini_embed_dimensions: int = 768
-    gemini_timeout_seconds: int = 180
+    gemini_timeout_seconds: int = 120
     gemini_max_output_tokens: int = 0
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_embed_model: str = "nomic-embed-text"
