@@ -1,143 +1,195 @@
 # LearnerTutors backend
+Source code [Github Repository](https://github.com/yedd77/LearnerTutors)
 
-FastAPI backend for **LearnerTutors**, a course-aware AI learning assistant inside Moodle. It indexes lecturers' course documents and answers student questions grounded in those documents, with source citations.
 
-The Moodle plugin ([LearnerTutors-FE](https://github.com/yedd77/LearnerTutors-FE), installed as `local_ragassistant`) is the only client. It authenticates every request with a shared secret, and it decides which chat provider and model to use. This backend never picks a generation model by itself.
+## Installation
 
-- **Chat providers:** OpenAI, Gemini or local Ollama. Moodle sends the provider and model with every request and pushes the API keys through `/api/v1/admin/config`. Switching model in Moodle applies to the next request, with no restart.
-- **Retrieval:** ChromaDB, filtered by course and the per-document retrieval switch. A calibrated relevance threshold means off-topic questions get a "couldn't find relevant text" reply instead of an invented answer.
-- **Chat workflow:** a LangGraph flow. Greetings get a short reply without retrieval, follow-ups are rewritten using the chat history, and weak results get one retry with a rewritten query. See [structure.md](structure.md).
-
-## Prerequisites
-
-- Python 3.12 (developed on 3.12.8).
-- One embedding provider: an OpenAI or Gemini key, or [Ollama](https://ollama.com) running locally with an embedding model such as `nomic-embed-text`.
-- Ollama, only if you want local chat models (e.g. `ollama pull qwen2.5:7b-instruct`) or the default evaluation setup.
-
-## Install
-
-```bash
-python -m venv .venv
-# Windows (Git Bash): source .venv/Scripts/activate   PowerShell: .venv\Scripts\Activate.ps1
-# macOS/Linux:        source .venv/bin/activate
-
-pip install -r requirements.txt          # run the API
-pip install -r requirements-dev.txt      # + tests (pytest)
-pip install -r requirements-eval.txt     # + RAGAS evaluation tooling (optional)
+**1. Create virtual environment and install**
+```Bash
+py -3.12 -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
 ```
 
-## Configure `.env`
+**If PowerShell refuses to run `Activate.ps1`, allow local scripts for your user first:**
+```Bash
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+**2. Copy `env` file**
+```Bash
+cp .env.example .env
+```	
 
-Create `.env` in the repository root. Only the first three settings are required, and everything else has a working default.
+**3. Generate secrets**
+```Bash
+#value for RAG_API_KEY 
+python -c "import secrets; print(secrets.token_urlsafe(48))"
 
-```ini
-# Shared Moodle-to-backend secret, at least 32 characters. Put the same value in Moodle's
-# "Application API key" setting.
-RAG_API_KEY=
+#value for RUNTIME_CONFIG_ENCRYPTION_KEY
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+The first command prints the value for `RAG_API_KEY`, and the second prints the value for `RUNTIME_CONFIG_ENCRYPTION_KEY`. Use each print generated in `.env` respectively.
 
-# Fernet key that encrypts the provider keys Moodle sends (storage/runtime_config.json).
-# Generate it once and keep it: changing it makes the saved keys unreadable.
-RUNTIME_CONFIG_ENCRYPTION_KEY=
+**4. `.env` configuration**	
 
-# Embedding model used for indexing and retrieval (openai | gemini | ollama).
-EMBEDDING_PROVIDER=openai
-EMBEDDING_MODEL=text-embedding-3-small
+    
+|Variable|Description  |
+|--|--|
+| `APP_NAME` | application name |
+|`APP_ENV`|set to "production" on a real server; will hide some endpoints for debugging |
+|`LOG_LEVEL`|set to "notset" to disable logging, read [docs](https://docs.python.org/3/library/logging.html?utm_source=chatgpt.com) for documentation.|
+
+**5. Ollama installation and configuration**
+Follow this step if you does not have API key from any cloud provider (eg: OpenAI, Gemini) or want a fallback model if cloud provider failed to response. 
+
+1.  Visit the official [Ollama download page](https://ollama.com/download).
+2.  Download the Windows installer.
+3.  Run the installer and complete the installation.
+4.  Open PowerShell or Command Prompt.
+   
+Verify the installation:
+
+```powershell
+ollama --version
+```
+**Find a model**
+
+Browse available open-weight models through  [Ollama Model Library](https://ollama.com/library). Before choosing a model, check its model description, required hardware specification to run such model and read documentation for the [Model Selection](#model-selection) for LearnerTutors.  Alternatively, refer to the [Tested Models]() list for a selection of open weight models which already tested with LearnerTutors.
+
+**Download a model**
+
+After selecting a model, copy its model name and tag from the Ollama Library.
+
+```powershell
+ollama pull <model-name>:<tag>
 ```
 
-Generate the two secrets:
+For example:
 
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(48))"                               # RAG_API_KEY
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"  # RUNTIME_CONFIG_ENCRYPTION_KEY
+```powershell
+ollama pull qwen3:8b
 ```
 
-**Chat provider, model and keys come from Moodle** (Site administration → Plugins → Local plugins → Course Learning Assistant). See [docs/PROVIDER_CREDENTIALS.md](docs/PROVIDER_CREDENTIALS.md). `OPENAI_API_KEY` and `GEMINI_API_KEY` in `.env` are only fallbacks; a key saved in Moodle takes precedence. Embeddings use the embedding key saved in Moodle for their provider; without one they use the chat key for that provider (Moodle, then `.env`).
+The download may take some time depending on the model size and internet connection.
 
-**Changing the embedding provider or model is a migration, not a setting.** Each embedding model has its own Chroma collection, because vectors from different models can't be compared. After a change, every document must be re-indexed before it can be found again. The old collection stays on disk, so switching back makes it usable again. `EMBEDDING_PROVIDER`/`EMBEDDING_MODEL` in `.env` are the defaults; Moodle can override them, and the backend then reports `reindex_required: true` so Moodle queues a full reindex.
+**Verify downloaded models**
 
-### Optional settings (defaults shown)
+List the models currently installed:
 
-| Setting | Default | Purpose |
-|---|---|---|
-| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama server for chat and/or embeddings |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
-| `OPENAI_TIMEOUT_SECONDS` / `GEMINI_TIMEOUT_SECONDS` / `OLLAMA_TIMEOUT_SECONDS` | 120 / 180 / 180 | Provider request timeouts |
-| `TOP_K` | 6 | Passages given to the model per question (some tools use 10) |
-| `RETRIEVAL_CANDIDATES` | 20 | Candidates per query from dense and keyword search before fusion and reranking (max 50) |
-| `RAG_RERANK` | true | One LLM call reorders the candidates when more than `TOP_K` are relevant |
-| `RETRIEVAL_NEIGHBOUR_HITS` | 3 | The best N passages are merged with their neighbouring chunks |
-| `RETRIEVAL_MAX_DISTANCE` | calibrated per embedding model | Relevance cut-off. `text-embedding-3-small` uses 0.70; uncalibrated models are not filtered (`GET /admin/config` reports `relevance_filter`; measure one with `eval/calibrate_threshold.py`). `0` disables it. See DECISION-005 in `conductor/decision-log.md` |
-| `RAG_MAX_RETRIEVAL_ATTEMPTS` | 2 (max 3) | First search plus rewritten retries |
-| `RAG_AUX_TIMEOUT_SECONDS` | 20 | Timeout for the classify/rewrite LLM calls. On timeout, the request carries on without them |
-| `CHROMA_PATH` / `CHROMA_COLLECTION` | `./storage/chroma` / `ragassistant_chunks` | Vector store location and name prefix |
-| `CHUNK_SIZE` / `CHUNK_OVERLAP` | 900 / 150 | Characters per chunk. Changing these needs a re-index |
-| `MAX_UPLOAD_MB` / `MAX_PAGES` / `MAX_CHUNKS` | 20 / 300 / 2000 | Upload limits |
-| `PDF_OCR_ENABLED` / `PDF_OCR_LANGUAGE` / `PDF_OCR_DPI` / `PDF_OCR_MAX_PAGES` | false / eng / 300 / 50 | OCR for PDF pages without a text layer (needs Tesseract; about 1-3 s per page) |
-| `INDEXING_WORKERS` / `INDEXING_QUEUE_LIMIT` / `INDEX_JOB_TTL_HOURS` | 1 / 20 / 24 | Background indexing: worker threads, waiting jobs before 429, hours finished job records are kept |
-| `RETRIEVAL_WORKERS` | 64 | Thread pool for synchronous Chroma and embedding calls |
-| `LANGSMITH_TRACING` | `false` | Keep this off unless you're allowed to send student questions to LangSmith |
-| `LOG_LEVEL` / `APP_ENV` | `INFO` / `development` | `APP_ENV=production` hides `/docs` |
+```powershell
+ollama list
+```
 
-## Run
+**Test a model**
+
+Run the downloaded model:
+
+```powershell
+ollama run <model-name>:<tag>
+```
+
+Enter a test prompt to verify that the model responds correctly. Use `/bye` to exit the interactive session.
+
+**6. Starts the server**
+
+From the repository root, with the virtual environment active:
 
 ```bash
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-- `GET /health`: liveness check, no authentication.
-- `GET /ready`: opens Chroma and returns the indexed chunk count, or `503` if the vector store is unavailable.
-- `GET /docs`: interactive API reference (not available when `APP_ENV=production`).
+- Keep `--host 127.0.0.1`, both when Moodle runs on the same machine and when a reverse proxy on this machine provides HTTPS. If Moodle is on another machine, Moodle needs an HTTPS address anyway, so don't expose port 8000 directly. See [step 11.3](#113-https-and-network-access).
+- **Run a single worker.** Don't add `--workers`. Background jobs, locks and caches live in process memory, and ChromaDB's local storage is not safe to share between processes.
+- On the first start the backend creates `storage/` (for the Chroma database, runtime config, jobs and generated files) in the repository root.
 
-All `/api/v1/*` routes require the `X-RAG-API-Key: <RAG_API_KEY>` header. Supported upload formats are PDF, DOCX, PPTX, TXT and Markdown. Scanned PDFs are read only when `PDF_OCR_ENABLED=true` and Tesseract (with the language data for `PDF_OCR_LANGUAGE`) is installed on the server.
+The startup log should contain a line like:
 
-## Project layout
-
-```text
-app/
-  main.py, config.py, security.py, schemas.py   FastAPI app, settings, API-key auth, request/response models
-  api/          HTTP routes (chat, documents, document images, admin, downloads, illustrations)
-  rag_graph/    LangGraph chat workflow (state, nodes, graph)
-  prompts/      prompt templates (core/, graph/, tools/ .md files) and the code that loads, routes and builds them
-  providers/    LLM and embedding clients, configuration checks, API usage tracking
-  ingestion/    parsing, chunking, document images and vision descriptions, background index jobs
-  retrieval/    ChromaDB vector store, keyword index, retrieval and figure relevance
-  tools/        learning tools: study sheets/notes, quizzes, flashcards, exams, illustrations, suggestions
-  pdf/          PDF rendering for study sheets and exam papers
-  common/       small shared helpers (temporary files, math text, pending chat actions)
-tests/          mirrors app/ (api/, ingestion/, retrieval/, ...); shared helpers and fixtures in tests/support/
-eval/           RAGAS evaluation and regression scripts
+```
+startup.vector_store.ready chunks=0 duration_ms=...
 ```
 
-## Test
+
+**7. Check that it works**
+
+In a second terminal:
 
 ```bash
-python -m pytest -q
+# Liveness (no key needed)
+curl http://127.0.0.1:8000/health
+# → {"status":"ok","service":"RAG Assistant API","environment":"development"}
+
+# Readiness: Chroma opens (no key needed)
+curl http://127.0.0.1:8000/ready
+# → {"status":"ready","indexed_chunks":0}
+
+# Authentication (replace <key> with your RAG_API_KEY)
+curl -X POST -H "X-RAG-API-Key: <key>" http://127.0.0.1:8000/api/v1/admin/connection-test
+# → {"status":"ok","authenticated":true}
 ```
 
-The suite runs fully offline in about 15–25 s. Provider calls are stubbed, a network guard fails any test that tries to reach the internet, and Chroma and the runtime config use temporary directories. Your `.env` and `storage/` are never touched.
 
-## Evaluate (RAGAS)
+For models used by LearnerTutors, also verify their required capabilities before configuring them. 
 
-A three-step pipeline. Install `requirements-eval.txt` first. Steps 1 and 3 use local Ollama by default.
 
-```bash
-# 1. Build a question/reference dataset from eval/test_docs/ → eval/output/evaluation_dataset.csv
-RAGAS_LLM_MODEL=qwen2.5:7b-instruct python eval/generate_dataset.py
 
-# 2. Ask the running backend every question → eval/output/rag_responses.csv
-#    Index eval/test_docs/ into the course first. --provider/--model default to the model selected in Moodle.
-python eval/run_rag_response.py --course-id 2 --user-id 10 --endpoint /api/v1/chat --limit 5
 
-# 3. Score faithfulness, answer relevancy, context precision and context recall → eval/results/
-RAGAS_LLM_MODEL=qwen2.5:7b-instruct python eval/run_evaluation.py
-```
+## Models selection 
+**Model Capability**
+LearnerTutors support multiple cloud AI provider as well as open weight model through Ollama to handle question answering, response generation and making flow decision. However, the selected model require this criteria to maintain the baseline performance: 
+> Keep in mind that this criteria apply to both cloud and locally hosted models
+>
+| Capability|Description|
+|--|--|
+| Text generation | Generates answers, explanations and learning content.|
+|Structured output (JSON)|Required|Used for structured responses, classification and content generation.|
+|Embedding|Used for text embedding|
+|Context  window size| Model should have atleast 16K context windows size. Model with smaller than that could fail or quietly drop context making the performance drop|
+|Support image input| Lets the plugin see and understand images making output response more contextual|
+|Support image output|Lets the plugin able to generate image output in the response|
 
-**Cost note:** step 2 sends real chat requests. Each question also costs one query embedding with your embedding provider, plus up to 3 extra LLM calls for classifying and rewriting. With OpenAI or Gemini selected, that uses paid API credit. Use `--limit` for a trial run. Steps 1 and 3 call whatever `RAGAS_BASE_URL` points to (default: local Ollama, free).
+**Model Capability Matrix**
+Table below shows which capability is required for each models used inside the plugin
 
-In PowerShell, set the variable first: `$env:RAGAS_LLM_MODEL="qwen2.5:7b-instruct"`.
+ 
+| **Capability** | **LLM Model** | **Image Generation Model** | **Text Embedding Model** | **Vision Model** | **Local LLM Fallback** |
+|---|:---:|:---:|:---:|:---:|:---:|
+| Text generation | Required | -| — | Required | Required |
+| Structured output (JSON) | Required | — | — | — | Required |
+| Text embedding | — | — | Required | — | — |
+| Image input | Optional | -| — | Required | Optional |
+| Image output | Output | Required | — | — | — |
+ 
+ **Model Reusability**
+A single underlying model can be configured for multiple roles if it meets the requirements of each role. For example, a multimodal model that supports text generation, structured output and image input could serve as both the LLM and Vision model.
 
-## More documentation
+**Tested Model**
+Below is the list of models which already being tested for the plugin.                                                                                                                                                                                                                                                               
 
-- [structure.md](structure.md): module layout, request flows and the chat graph.
-- [docs/PROVIDER_CREDENTIALS.md](docs/PROVIDER_CREDENTIALS.md): how Moodle stores and syncs provider keys.
-- `conductor/decision-log.md`: architecture decisions (LangChain/LangGraph, relevance threshold, personal uploads).
+| Model Name | Model ID | LLM Model | Image Generation Model | Text Embedding Model | Vision Model |
+|---|---|---|---|---|---|
+| Gemini 4 Carbon | `gemini-4-carbon` | ✅ | - | - | ✅ |
+| Gemini 4 Neon | `gemini-4-neon` | ✅ | - | - | ✅ |
+| Gemini 3.6 Flash | `gemini-3.6-flash` | ✅ | - | - | ✅ |
+| Gemini 3.5 Flash Lite | `Deprecated`  | ✅ | - | - | ✅ |
+| Gemini 3.1 Pro| `gemini-3.1-pro`  | ✅ | - | - | - |
+| Gemini 3.1 Flash-Lite | `gemini-3.1-flash-lite` | ✅ | - | - | ✅ |
+| Gemini 2.5 Flash | `Deprecated` | ✅ | - | - | ✅ |
+| GPT-6 Luna | `gpt-6-luna` | ✅ | - | - | ✅ |
+| GPT-6.3 Astra | `gpt-6.3-astra` | ✅ | - | - | ✅ |
+| GPT-6.2 SOL | `gpt-6.2-sol` | ✅ | - | - | ✅ |
+| GPT-6.1 Terra | `gpt-6.1-terra` | ✅ | - | - | ✅ |
+| GPT-6 SOL | `gpt-6-sol` | ✅ | - | - | ✅ |
+| GPT-5.5 Pro | `gpt-5.5-pro` | ✅ | - | - | ✅ |
+| GPT-5.4 Mini | `Deprecated ` | ✅ | - | - | ✅ |
+| Qwen3 1.7B (Self-host) | `qwen3:1.7b` | ✅ | - | - | - |
+| Qwen2.5 7B (Self-host) | `qwen2.5:7b` | ✅ | - | - | - |
+| Qwen3 8B (Self-host) | `qwen3:8b`  | ✅ | - | - | - |
+|Nomic Embed Text (Self-host)|`nomic-embed-text:latest`| - | - | ✅ | - |
+|Text Embedding 3 Large|`text-embedding-3-large`|||✅||
+|Text Embedding 3 Small|`text-embedding-3-small`|||✅||
+|Gemini Embedding 2|`gemini-embedding-2`|||✅||
+|GPT Image 2.5 Flare|`gpt-image-2.65-flare`||✅|||
+|GPT Image 2.6 Sunburst|`gpt-image-2.6-sunburst`||✅|||
+
+>This list of  tested model were updated as 18 December 2026, some model might be deprecated. Check with provider documentation for more details about specific model
