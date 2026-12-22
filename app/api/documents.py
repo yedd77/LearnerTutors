@@ -695,6 +695,7 @@ def toggle_retrieval(
         )
         is_paper = blueprints.set_enabled(course_id, document_id, request.enabled)
     except Exception as exc:
+        logger.exception("Retrieval toggle failed for document %s in course %s: %s", document_id, course_id, exc)
         raise HTTPException(
             500,
             f"Failed to update retrieval setting: {exc}",
