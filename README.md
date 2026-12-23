@@ -1,5 +1,7 @@
+
 # LearnerTutors backend
-Source code [Github Repository](https://github.com/yedd77/LearnerTutors)
+Backend Source code (This Repo) -  [Github Repository](https://github.com/yedd77/LearnerTutors) 
+Frontend Source Code (Plugin Repo) - [Github Repository](https://github.com/yedd77/LearnerTutors-FE) 
 
 
 ## Installation
@@ -55,7 +57,7 @@ ollama --version
 ```
 **Find a model**
 
-Browse available open-weight models through  [Ollama Model Library](https://ollama.com/library). Before choosing a model, check its model description, required hardware specification to run such model and read documentation for the [Model Selection](#model-selection) for LearnerTutors.  Alternatively, refer to the [Tested Models]() list for a selection of open weight models which already tested with LearnerTutors.
+Browse available open-weight models through  [Ollama Model Library](https://ollama.com/library). Before choosing a model, check its model description, required hardware specification to run such model and read documentation for the [Model Selection](#models-selection ) for LearnerTutors.  Alternatively, refer to the [Tested Models](#tested-models) list for a selection of open weight models which already tested with LearnerTutors.                                                                           
 
 **Download a model**
 
@@ -130,7 +132,7 @@ curl -X POST -H "X-RAG-API-Key: <key>" http://127.0.0.1:8000/api/v1/admin/connec
 
 
 For models used by LearnerTutors, also verify their required capabilities before configuring them. 
-
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     
 
 
 
@@ -163,7 +165,7 @@ Table below shows which capability is required for each models used inside the p
  **Model Reusability**
 A single underlying model can be configured for multiple roles if it meets the requirements of each role. For example, a multimodal model that supports text generation, structured output and image input could serve as both the LLM and Vision model.
 
-**Tested Model**
+## Tested Models
 Below is the list of models which already being tested for the plugin.                                                                                                                                                                                                                                                               
 
 | Model Name | Model ID | LLM Model | Image Generation Model | Text Embedding Model | Vision Model |
@@ -192,4 +194,4 @@ Below is the list of models which already being tested for the plugin.
 |GPT Image 2.5 Flare|`gpt-image-2.65-flare`||✅|||
 |GPT Image 2.6 Sunburst|`gpt-image-2.6-sunburst`||✅|||
 
->This list of  tested model were updated as 18 December 2026, some model might be deprecated. Check with provider documentation for more details about specific model
+>The list of  tested model were updated as 18 December 2026, some model might be deprecated. Check with provider documentation for more details about specific model
