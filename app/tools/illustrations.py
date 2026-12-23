@@ -3,9 +3,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import logging
 import time
 import uuid
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -21,32 +21,9 @@ IMAGE_DIR = ROOT / "storage" / "illustrations"
 
 logger = logging.getLogger(__name__)
 
-
 def image_ttl_seconds() -> int:
-    """How long an illustration (file and link) lives: ILLUSTRATION_TTL_MINUTES, at least a minute."""
-    return max(60, get_settings().illustration_ttl_minutes * 60)
-
-
-def cleanup_expired(now: float | None = None) -> int:
-    """Delete stored illustrations older than the TTL; return how many were removed.
-
-    Age is the PNG's modification time, which _store_image sets when it writes it.
-    """
-    if not IMAGE_DIR.is_dir():
-        return 0
-    now = time.time() if now is None else now
-    ttl = image_ttl_seconds()
-    removed = 0
-    for path in IMAGE_DIR.glob("*.png"):
-        try:
-            if now - path.stat().st_mtime > ttl:
-                path.unlink(missing_ok=True)
-                removed += 1
-        except OSError:
-            continue                      # removed meanwhile or locked; the next sweep retries
-    if removed:
-        logger.info("illustration.cleanup removed=%s", removed)
-    return removed
+    """How long an illustration lives, in seconds (at leasts 1 minutes)."""
+    return max(1,int(get_settings().illustration_ttl_minutes))*60
 
 
 def _signature(image_id: str, expires: int) -> str:
@@ -204,7 +181,7 @@ def check_image_generation(settings: Any) -> int:
 
 
 def _store_image(image_bytes: bytes) -> str:
-    """Save the PNG under a random ID and return a signed URL valid for image_ttl_seconds()."""
+    """Save the PNG under a random ID and return a signed URL valid for IMAGE_TTL seconds."""
     if not image_bytes:
         raise RuntimeError("Image provider returned an empty image.")
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -234,6 +211,25 @@ def serve_illustration(image_id: str, expires: int, signature: str) -> FileRespo
     if not path.is_file():
         raise HTTPException(404, "Illustration not found.")
     return FileResponse(path, media_type="image/png", filename="explanation.png")
+
+def cleanup_expired(now: float | None = None) -> int:
+    """Delete  illustrations older than image_ttl?_seconds(); returh the number removed"""
+    if not IMAGE_DIR.is_dir():
+        return 0
+    now = time.time() if now is None else now
+    cutoff  = now - image_ttl_seconds()
+    removed = 0
+    for path in IMAGE_DIR.iterdir():
+        try:
+            if path.is_file() and path.stat().st_mtime <= cutoff:
+                path.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            logger.warning(f"Failed to delete expired illustration {path}")
+        
+        if removed:
+            logger.info(f"Removed {removed} expired illustrations")
+        return removed
 
 
 async def generate_illustration_async(question: str, answer: str, context: str) -> str:
