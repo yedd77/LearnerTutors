@@ -699,6 +699,8 @@ async def generate(state: RagState, runtime: Runtime[RagContext]) -> dict:
                          marker_stats["over_limit"], document_images.MAX_PLACED_PER_ANSWER)
     # Only figures the answer shows are returned; unplaced ones are never displayed.
     images = [image for image in images if image["placed"]]
+    # Split sources into cited ("Sources") and retrieved-only ("Also read") for Moodle.
+    sources = retrieval.mark_cited(answer, sources)
     return {"answer": answer, "context": context, "sources": sources, "images": images,
             "outcome": "answered", "llm_calls": 1 + figure_calls}
 

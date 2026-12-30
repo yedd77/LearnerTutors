@@ -102,6 +102,9 @@ class SourceItem(BaseModel):
     chunk_id: str
     excerpt: str
     markers: list[str]
+    # Chat answers: True when the answer cites one of ``markers`` ("Sources"), False when
+    # the page was only retrieved ("Also read"). None where inline citations don't apply.
+    cited: bool | None = None
 
 
 class ChatResponse(BaseModel):

@@ -207,3 +207,25 @@ def build_context_and_sources(matches: list[dict],
             sources[source_index].markers.append(f"S{i}")
     block = figures_block(images or [])
     return "\n\n".join(passages + ([block] if block else [])), sources
+
+
+# A bracketed group in the answer, e.g. "[S1]" or "[S1, S3]".
+_CITATION_GROUP = re.compile(r"\[([^\[\]]*)\]")
+_PASSAGE_MARKER = re.compile(r"\bS(\d+)\b")
+
+
+def cited_markers(answer: str) -> set[str]:
+    """Passage markers (``S1``, ``S3`` ...) the answer cites inside square brackets."""
+    return {f"S{number}" for group in _CITATION_GROUP.findall(answer)
+            for number in _PASSAGE_MARKER.findall(group)}
+
+
+def mark_cited(answer: str, sources: list[SourceItem]) -> list[SourceItem]:
+    """Set ``cited`` on each source: True if the answer cites any of its markers.
+
+    Uncited sources are kept (shown as "Also read"); order is unchanged.
+    """
+    cited = cited_markers(answer)
+    for source in sources:
+        source.cited = any(marker in cited for marker in source.markers)
+    return sources

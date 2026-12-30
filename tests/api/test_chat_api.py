@@ -77,6 +77,25 @@ def test_sources_are_deduplicated_by_document_and_page(client, auth, stub_genera
     assert sorted(m for s in body["sources"] for m in s["markers"]) == ["S1", "S2", "S3"]
 
 
+def test_sources_are_flagged_cited_or_also_read(client, auth, stub_generation):
+    vs.index_document("multi", "multi.txt", 1, 10, [
+        {"page": 1, "text": "photosynthesis first chunk", "chunk_index": 0},
+        {"page": 2, "text": "photosynthesis second chunk", "chunk_index": 5},
+        {"page": 3, "text": "photosynthesis third chunk", "chunk_index": 10},
+    ])
+    stub_generation.answer = "Only the top passage is used [S1]."
+    sources = ask(client, auth).json()["sources"]
+    assert len(sources) == 3  # uncited pages are still returned, for "Also read"
+    cited = {s["markers"][0]: s["cited"] for s in sources}
+    assert cited == {"S1": True, "S2": False, "S3": False}
+
+
+def test_answer_without_markers_cites_no_source(client, auth, stub_generation, bio):
+    stub_generation.answer = "An answer with no citations."
+    [source] = ask(client, auth).json()["sources"]
+    assert source["cited"] is False
+
+
 def test_excerpt_is_truncated(client, auth, stub_generation):
     index_text("long", "photosynthesis " + "word " * 200)
     [source] = ask(client, auth).json()["sources"]

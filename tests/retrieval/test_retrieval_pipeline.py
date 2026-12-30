@@ -436,3 +436,16 @@ def test_pdf_page_two_is_page_two_in_the_header_and_the_sources():
     context, sources = retrieval.build_context_and_sources([match])
     assert context.startswith("[S1] File: two_pages.pdf; page/slide: 2\n")
     assert [(source.page, source.markers) for source in sources] == [(2, ["S1"])]
+
+
+def test_cited_markers_reads_only_bracketed_passage_markers():
+    answer = "One [S1]. Two [S2][S4]. Three [S3, S5]. Figure [IMG1]. Bare S6 and [S10] too."
+    assert retrieval.cited_markers(answer) == {"S1", "S2", "S3", "S4", "S5", "S10"}
+
+
+def test_mark_cited_matches_any_marker_of_a_merged_source():
+    from app.schemas import SourceItem
+    merged = SourceItem(document_id="d", filename="f", page=1, chunk_id="c", excerpt="", markers=["S1", "S3"])
+    other = SourceItem(document_id="d", filename="f", page=2, chunk_id="c2", excerpt="", markers=["S2"])
+    retrieval.mark_cited("Uses the second part [S3].", [merged, other])
+    assert (merged.cited, other.cited) == (True, False)
