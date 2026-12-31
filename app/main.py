@@ -5,9 +5,13 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.common import errors
 from app.config import apply_tracing_policy, get_settings
 
 # Disable LangSmith tracing before any LangChain module is imported or used.
@@ -117,6 +121,44 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+def _error_body(request: Request, detail, full: str) -> dict:
+    """``detail`` unchanged, plus the error code, Moodle's display text and the request id."""
+    return {
+        "detail": detail,
+        "code": full,
+        "display": errors.display(full),
+        "request_id": getattr(request.state, "request_id", None),
+    }
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    """Every HTTPException; one raised without a code gets B9999 (a raise site to fix)."""
+    if exc.status_code in (204, 304):
+        return Response(status_code=exc.status_code, headers=exc.headers)
+    code = exc.code if isinstance(exc, errors.AppError) else errors.UNCLASSIFIED
+    full = errors.full_code(code, exc.status_code)
+    return JSONResponse(_error_body(request, exc.detail, full), status_code=exc.status_code,
+                        headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    """FastAPI's usual 422 body (``detail`` is the list of field errors), plus B0201."""
+    full = errors.full_code("B0201", 422)
+    return JSONResponse(_error_body(request, jsonable_encoder(exc.errors()), full), status_code=422)
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    """Anything uncaught: a safe 500 with a code; the traceback is logged by the server."""
+    code = errors.code_for_exception(exc, errors.UNCLASSIFIED)
+    status = errors.status_for(code)
+    return JSONResponse(_error_body(request, "Internal Server Error", errors.full_code(code, status)),
+                        status_code=status)
+
+
 app.include_router(admin.router, prefix="/api/v1")
 app.include_router(documents.router, prefix="/api/v1")
 app.include_router(chat.router, prefix="/api/v1")
@@ -173,8 +215,8 @@ def health():
 
 
 @app.get("/ready")
-def ready():
-    """Readiness check: Chroma opens and reports its chunk count, otherwise 503."""
+def ready(request: Request):
+    """Readiness check: Chroma opens and reports its chunk count, otherwise 503 with B0501."""
     try:
         from app.retrieval.vector_store import get_collection
 
@@ -182,7 +224,6 @@ def ready():
         return {"status": "ready", "indexed_chunks": collection.count()}
     except Exception:
         logging.exception("Readiness check failed")
-        return JSONResponse(
-            status_code=503,
-            content={"status": "not_ready", "detail": "backend not ready"},
-        )
+        # Built directly (not raised), so it adds the error-code fields itself.
+        body = _error_body(request, "backend not ready", errors.full_code("B0501", 503))
+        return JSONResponse(status_code=503, content={"status": "not_ready", **body})

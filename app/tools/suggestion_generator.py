@@ -70,7 +70,8 @@ def _strip_code_fence(text: str) -> str:
 def _require_generation_model(settings: Settings) -> None:
     """Raise ProviderError when Moodle has not yet synced a chat provider and model."""
     if not settings.llm_provider or not settings.llm_model:
-        raise ProviderError("No generation provider/model is configured in Moodle runtime settings.")
+        raise ProviderError("No generation provider/model is configured in Moodle runtime settings.",
+                            cause="09")
 
 
 def _select_suggestions(values: list[Any]) -> list[str]:

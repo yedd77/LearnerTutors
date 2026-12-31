@@ -189,7 +189,10 @@ class IndexJobResponse(BaseModel):
     describing, embedding, images, suggestions, done, failed, cancelled,
     interrupted) and ``progress``
     is 0-100. On failure ``error`` is a client-safe message and ``error_code``
-    the HTTP status the synchronous endpoint would have returned. ``result``
+    the HTTP status the synchronous endpoint would have returned. ``code`` is
+    the error code (e.g. ``B0308-422``, see app/common/errors.py) and ``display``
+    the text Moodle shows for it; both are None unless the job failed or was
+    cancelled (and for jobs recorded before error codes existed). ``result``
     is the ``IndexResponse`` body once ready. Timestamps are ISO-8601 UTC.
     """
     job_id: str
@@ -201,9 +204,19 @@ class IndexJobResponse(BaseModel):
     progress: int
     error: str | None = None
     error_code: int | None = None
+    code: str | None = None
+    display: str | None = None
     result: dict | None = None
     created_at: str
     updated_at: str
+
+    @model_validator(mode="after")
+    def display_text(self) -> "IndexJobResponse":
+        """``display`` is derived from ``code``: "Backend returned error code B0308-422"."""
+        from app.common.errors import display
+
+        self.display = display(self.code) if self.code else None
+        return self
 
 
 class IndexResponse(BaseModel):

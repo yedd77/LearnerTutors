@@ -60,6 +60,16 @@ def test_cleanup_deletes_only_illustrations_older_than_the_ttl():
     assert new_path.read_bytes() == PNG
 
 
+def test_cleanup_removes_every_expired_illustration_in_one_sweep():
+    """Regression: the loop used to return after the first file it looked at."""
+    paths = [illustrations.IMAGE_DIR / f"{parts(stored_url())[0]}.png" for _ in range(3)]
+    stale = time.time() - 61 * 60
+    for path in paths:
+        os.utime(path, (stale, stale))
+    assert illustrations.cleanup_expired() == 3
+    assert not any(path.exists() for path in paths)
+
+
 def test_cleanup_without_an_image_folder_is_a_no_op():
     assert not illustrations.IMAGE_DIR.exists()
     assert illustrations.cleanup_expired() == 0

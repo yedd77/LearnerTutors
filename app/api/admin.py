@@ -25,11 +25,14 @@ import os
 import threading
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel, Field, field_validator
 
+from app.common import errors
+from app.common.errors import AppError
 from app.config import (
-    RUNTIME_CONFIG_PATH, Settings, encrypt_provider_secret, get_settings, reload_settings,
+    RUNTIME_CONFIG_PATH, CredentialKeyError, Settings, decrypt_provider_secret,
+    encrypt_provider_secret, get_settings, reload_settings,
 )
 from app.security import RequireApiKey
 from app.providers.configuration_check import run_configuration_checks
@@ -136,7 +139,7 @@ def _validate_key_lengths(request: _ProviderSelection) -> None:
     for field, _, _, _ in _KEY_FIELDS:
         credential = getattr(request, field)
         if credential is not None and not 20 <= len(credential) <= 512:
-            raise HTTPException(422, "Provider API keys must contain between 20 and 512 characters.")
+            raise AppError("B0105", "Provider API keys must contain between 20 and 512 characters.")
 
 
 def _key_status(settings: Settings) -> dict[str, bool]:
@@ -164,6 +167,42 @@ def _vision_selection(request: _ProviderSelection) -> tuple[str, str]:
 def _embedding_source(runtime_data: dict[str, Any]) -> Literal["moodle", "env"]:
     """Whether the embedding provider/model comes from a Moodle override or ``.env``."""
     return "moodle" if runtime_data.get("embedding_provider") else "env"
+
+
+_UNREADABLE_CONFIG = ("The stored runtime configuration cannot be read. Fix or remove "
+                      "storage/runtime_config.json on the backend, then save again.")
+
+
+def _read_runtime_file_for_update() -> dict[str, Any]:
+    """The stored runtime config before a save; B0103 if the file exists but cannot be parsed.
+
+    ``_read_runtime_file`` treats an unreadable file as empty, which is right for
+    reading but would make a save rewrite the file without its stored keys. Valid
+    JSON that is not an object holds no keys, so a save may still repair it.
+    """
+    if not RUNTIME_CONFIG_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        raise AppError("B0103", _UNREADABLE_CONFIG) from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _check_kept_keys(stored: dict[str, dict], request: "_ProviderSelection") -> None:
+    """B0102 (or B0101) if a stored key this save keeps cannot be decrypted with the current key.
+
+    Saving would otherwise keep it next to new keys encrypted with a different key.
+    A key the request replaces or clears is not checked, so re-entering it fixes this.
+    """
+    for field, clear_flag, section, provider in _KEY_FIELDS:
+        encrypted = stored[section].get(provider)
+        if not encrypted or getattr(request, clear_flag) or getattr(request, field):
+            continue
+        try:
+            decrypt_provider_secret(encrypted)
+        except CredentialKeyError as exc:
+            raise AppError(exc.app_code, str(exc)) from exc
 
 
 def _read_runtime_file() -> dict[str, Any]:
@@ -318,23 +357,23 @@ def update_config(request: RuntimeConfigRequest):
         values["embedding_provider"] = request.embedding_provider
         values["embedding_model"] = request.embedding_model
     if not values["llm_model"]:
-        raise HTTPException(422, "A chat model is required.")
+        raise AppError("B0105", "A chat model is required.")
     # Validate credentials without placing their values in Pydantic error responses.
     _validate_key_lengths(request)
     if request.reuse_chat_api_key and request.llm_provider != request.image_provider:
-        raise HTTPException(
-            422,
+        raise AppError(
+            "B0105",
             "The chat API key can only be reused when chat and image providers are the same.",
         )
     if embedding_reuse:
         reuse_error = chat_key_reuse_error(request.embedding_provider, request.llm_provider)
         if reuse_error:
-            raise HTTPException(422, reuse_error)
+            raise AppError("B0105", reuse_error)
 
     try:
         with _config_lock:
             RUNTIME_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            current_data = _read_runtime_file()
+            current_data = _read_runtime_file_for_update()
             before = get_settings()
             identity_before = before.embedding_identity
             vision_before = (before.vision_provider, before.vision_model)
@@ -342,6 +381,7 @@ def update_config(request: RuntimeConfigRequest):
             for section in _KEY_SECTIONS:
                 section_data = current_data.get(section, {})
                 stored[section] = section_data if isinstance(section_data, dict) else {}
+            _check_kept_keys(stored, request)
 
             # Empty/omitted fields preserve existing credentials. Explicit clear
             # flags are required to remove a Moodle-managed provider key.
@@ -383,6 +423,8 @@ def update_config(request: RuntimeConfigRequest):
             ),
         }
     except RuntimeError as exc:
-        raise HTTPException(503, str(exc)) from exc
+        # The encryption-key messages are fixed text written for administrators (config.py).
+        raise AppError(errors.code_for_exception(exc, "B0101"), str(exc), status=503) from exc
     except OSError as exc:
-        raise HTTPException(500, "Could not persist runtime configuration.") from exc
+        code = errors.code_for_exception(exc, "B0104")
+        raise AppError(code, "Could not persist runtime configuration.") from exc

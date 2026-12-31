@@ -216,7 +216,8 @@ def analyse_paper(filename: str, sections: list[dict],
     settings = settings or get_settings()
     if not settings.llm_provider or not settings.llm_model:
         raise llm_provider.ProviderError(
-            "No generation provider/model is configured in Moodle runtime settings.")
+            "No generation provider/model is configured in Moodle runtime settings.",
+            cause="09", subsystem="04")
     if not _paper_text(sections):
         raise ValueError("The paper has no extractable text.")
     result = llm_provider.generate_structured_sync(

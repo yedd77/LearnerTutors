@@ -102,6 +102,7 @@ def test_vision_failure_never_fails_indexing(client, auth, configure, vision):
     upload(client, auth, "krebs.pdf", pdf_with_figure())
     [entry] = images_service._manifest(1, "lec")
     assert entry["vision_status"] == "failed" and entry["vision_error"] == "openai returned HTTP 400."
+    assert entry["vision_error_code"] == "A0099"   # this test's ProviderError has no subsystem/cause set
     assert "description" not in entry
     assert len(image_records()) == 1                    # still searchable by caption and page text
 

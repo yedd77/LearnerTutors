@@ -16,6 +16,7 @@ from typing import Any, NamedTuple, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from app.common import errors
 from app.config import Settings, apply_tracing_policy, get_settings
 from app.providers import api_usage
 from app.prompts.prompt_builder import build_prompt_bundle
@@ -39,22 +40,30 @@ class ProviderError(RuntimeError):
     ``public_message`` is what API clients may see. It defaults to the full
     message; errors that embed an upstream response body or SDK exception text
     pass a shorter one, so provider internals stay in the server logs.
+
+    ``app_code`` is the error code (``A`` + subsystem + cause, see
+    app/common/errors.py), e.g. A0003 for a chat rate limit.
     """
 
     def __init__(self, message: str, *, retryable: bool = False, public_message: str | None = None,
-                 retry_after: float | None = None):
+                 retry_after: float | None = None, cause: str = "99", subsystem: str = "00"):
         super().__init__(message)
         self.retryable = retryable
         self.public_message = public_message or message
         self.retry_after = retry_after       # seconds the provider asked us to wait (429/503), if sent
+        self.app_code = errors.provider_code(subsystem, cause)
 
 
 class _Labels(NamedTuple):
-    """Error wording per entry point, kept identical to the pre-LangChain messages."""
+    """Error wording per entry point, kept identical to the pre-LangChain messages.
+
+    ``subsystem`` is the error code subsystem (00 chat, 02 vision, 04 structured output).
+    """
     unsupported: str
     no_model: str
     failed: str
     empty: str
+    subsystem: str = "00"
 
 
 _CHAT = _Labels("Unsupported chat provider", "No chat model configured",
@@ -62,7 +71,8 @@ _CHAT = _Labels("Unsupported chat provider", "No chat model configured",
 _GENERATION = _Labels("Unsupported generation provider", "No model configured",
                       "generation failed", "returned an empty response.")
 _STRUCTURED = _Labels("Unsupported generation provider", "No model configured",
-                      "structured generation failed", "returned an empty answer.")
+                      "structured generation failed", "returned an empty answer.", "04")
+_VISION = _GENERATION._replace(subsystem="02")      # same wording as before, vision error codes
 
 
 def _history_text(history: list[dict[str, Any]]) -> str:
@@ -80,21 +90,23 @@ def _resolve(provider: str | None, model: str | None,
     settings = get_settings()
     selected_provider = (provider or settings.llm_provider).lower()
     selected_model = (model or settings.llm_model).strip()
+    sub = labels.subsystem
     if selected_provider not in SUPPORTED_PROVIDERS:
-        raise ProviderError(f"{labels.unsupported}: {selected_provider}")
+        raise ProviderError(f"{labels.unsupported}: {selected_provider}", cause="08", subsystem=sub)
     if not selected_model:
-        raise ProviderError(f"{labels.no_model} for provider '{selected_provider}'.")
+        raise ProviderError(f"{labels.no_model} for provider '{selected_provider}'.",
+                            cause="09", subsystem=sub)
     if selected_provider == "openai" and not settings.openai_api_key:
-        raise ProviderError("OPENAI_API_KEY is not configured.")
+        raise ProviderError("OPENAI_API_KEY is not configured.", cause="10", subsystem=sub)
     if selected_provider == "gemini" and not settings.gemini_api_key:
-        raise ProviderError("GEMINI_API_KEY is not configured.")
+        raise ProviderError("GEMINI_API_KEY is not configured.", cause="10", subsystem=sub)
     return settings, selected_provider, selected_model
 
 
 def _finish(answer: Any, provider: str, labels: _Labels) -> str:
     """Return the stripped answer, or raise ProviderError if it is empty or not text."""
     if not isinstance(answer, str) or not answer.strip():
-        raise ProviderError(f"{provider} {labels.empty}")
+        raise ProviderError(f"{provider} {labels.empty}", cause="06", subsystem=labels.subsystem)
     return answer.strip()
 
 
@@ -180,7 +192,7 @@ def _chat_model(provider: str, model: str, *, json_mode: bool = False,
             client_kwargs={"timeout": settings.ollama_timeout_seconds},
             format="json" if json_mode else None,
         )
-    raise ProviderError(f"Unsupported provider: {provider}")
+    raise ProviderError(f"Unsupported provider: {provider}", cause="08")
 
 
 def _to_lc_messages(messages: list[dict[str, str]], provider: str) -> list:
@@ -293,10 +305,13 @@ def _langchain_error(exc: Exception, provider: str, labels: _Labels) -> Provider
         return ProviderError(f"{provider} returned HTTP {status}: {body}",
                              retryable=status in _RETRYABLE_STATUSES or status >= 500,
                              public_message=f"{provider} returned HTTP {status}.",
-                             retry_after=_retry_after(exc))
+                             retry_after=_retry_after(exc),
+                             cause=errors.cause_for_status(status), subsystem=labels.subsystem)
+    connection = _is_connection_failure(exc)
     return ProviderError(f"{provider} {labels.failed}: {type(exc).__name__}: {exc}",
-                         retryable=_is_connection_failure(exc),
-                         public_message=f"{provider} {labels.failed}.")
+                         retryable=connection,
+                         public_message=f"{provider} {labels.failed}.",
+                         cause="05" if connection else "99", subsystem=labels.subsystem)
 
 
 async def _with_fallback(call, provider: str | None, model: str | None,
@@ -450,6 +465,7 @@ async def _structured_once(provider: str, model: str, messages: list[dict[str, s
         raise ProviderError(
             f"{provider} returned malformed structured output: {str(exc)[:500]}",
             public_message=f"{provider} returned malformed structured output.",
+            cause="07", subsystem=_STRUCTURED.subsystem,
         ) from exc
 
 
@@ -478,7 +494,7 @@ async def generate_structured(messages: list[dict[str, str]], schema: type[Schem
         except TimeoutError as exc:
             raise ProviderError(
                 f"{selected_provider} structured generation timed out after {timeout}s.",
-                retryable=True,
+                retryable=True, cause="05", subsystem=_STRUCTURED.subsystem,
             ) from exc
         except Exception as exc:
             raise _langchain_error(exc, selected_provider, _STRUCTURED) from exc
@@ -564,12 +580,14 @@ def describe_image(image: bytes, instructions: str, provider: str, model: str,
     provider = (provider or "").lower()
     model = (model or "").strip()
     if provider not in SUPPORTED_PROVIDERS:
-        raise ProviderError(f"Unsupported vision provider: {provider}")
+        raise ProviderError(f"Unsupported vision provider: {provider}", cause="08", subsystem="02")
     if not model:
-        raise ProviderError(f"No vision model configured for provider '{provider}'.")
+        raise ProviderError(f"No vision model configured for provider '{provider}'.",
+                            cause="09", subsystem="02")
     if provider in ("openai", "gemini") and not vision_api_key(provider, settings):
         label = "OpenAI" if provider == "openai" else "Gemini"
-        raise ProviderError(f"No {label} API key is configured for the vision model.")
+        raise ProviderError(f"No {label} API key is configured for the vision model.",
+                            cause="10", subsystem="02")
     settings = _vision_settings(provider, settings)       # never the chat key when a vision key is set
     mime = "image/jpeg" if image[:2] == bytes([0xFF, 0xD8]) else "image/png"
     data_url = f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
@@ -580,11 +598,11 @@ def describe_image(image: bytes, instructions: str, provider: str, model: str,
     try:
         llm = _chat_model(provider, model, json_mode=json_mode, settings=settings)
         result = api_usage.counted(provider, model, lambda: llm.invoke(messages))
-        return _finish(_message_text(result), provider, _GENERATION)
+        return _finish(_message_text(result), provider, _VISION)
     except ProviderError:
         raise
     except Exception as exc:
-        raise _langchain_error(exc, provider, _GENERATION) from exc
+        raise _langchain_error(exc, provider, _VISION) from exc
 
 
 _bridge_lock = threading.Lock()

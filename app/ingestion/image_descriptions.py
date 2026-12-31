@@ -49,6 +49,7 @@ from typing import Callable, Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.common import errors
 from app.config import Settings, get_settings
 from app.providers import api_usage, llm_provider
 from app.ingestion import document_images
@@ -423,7 +424,8 @@ def analyse_image(png: bytes, entry: dict, provider: str, model: str,
             return parse_json(text, ImageUnderstanding)
         except (ValueError, ValidationError):
             if attempt:
-                raise llm_provider.ProviderError(f"{provider} returned malformed image analysis.")
+                raise llm_provider.ProviderError(f"{provider} returned malformed image analysis.",
+                                                 cause="07", subsystem="02")
             prompt = base + "\n\nYour previous reply was not valid JSON. Reply with the JSON object only."
     raise AssertionError("unreachable")
 
@@ -520,6 +522,7 @@ def _apply(entry: dict, understanding: ImageUnderstanding, key: str) -> None:
     entry["vision"] = key
     entry["vision_status"] = "ok"
     entry.pop("vision_error", None)
+    entry.pop("vision_error_code", None)
 
 
 def _valid_analysis(previous: dict | None, key: str) -> bool:
@@ -539,6 +542,7 @@ def _reuse(entry: dict, previous: dict | None, key: str, source: str = "reused")
         if field in previous:
             entry[field] = previous[field]
     entry.pop("vision_error", None)
+    entry.pop("vision_error_code", None)
     entry["vision_source"] = source
     return True
 
@@ -638,10 +642,12 @@ def analyse_entries(document_id: str, entries: list[dict], read_png: Callable[[s
         except Exception as exc:  # ProviderError or anything unexpected: record and go on
             entry["vision_status"] = "failed"
             entry["vision_error"] = getattr(exc, "public_message", None) or type(exc).__name__
+            # A02xx for provider failures (see app/common/errors.py); A0299 for anything else.
+            entry["vision_error_code"] = errors.code_for_exception(exc, "A0299")
             entry["vision"] = key
             entry["vision_calls"] = calls[0]
-            logger.warning("document.image_analysis.error document=%s image=%s error=%s",
-                           document_id, entry["image_id"], type(exc).__name__)
+            logger.warning("document.image_analysis.error document=%s image=%s error=%s code=%s",
+                           document_id, entry["image_id"], type(exc).__name__, entry["vision_error_code"])
             return "failed"
         _apply(entry, understanding, key)
         entry["vision_source"] = "analysed"

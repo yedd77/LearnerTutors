@@ -12,6 +12,7 @@ import logging
 import time
 
 import requests
+from app.common import errors
 from app.config import Settings, get_settings
 from app.providers import api_usage
 
@@ -34,7 +35,33 @@ def uses_nomic_prefixes(provider: str, model: str) -> bool:
 
 
 class EmbeddingError(RuntimeError):
-    """Embedding failed: bad configuration, a provider error, or an unexpected response."""
+    """Embedding failed: bad configuration, a provider error, or an unexpected response.
+
+    ``app_code`` is the error code: A01 + cause (see app/common/errors.py), e.g.
+    A0103 for an embedding rate limit.
+    """
+
+    def __init__(self, message: str, *, cause: str = "99"):
+        super().__init__(message)
+        self.app_code = errors.provider_code("01", cause)
+
+
+def _failure_cause(exc: BaseException) -> str:
+    """Error cause from an HTTP status or a timeout/connection error in the cause chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        response = getattr(current, "response", None)
+        for status in (getattr(response, "status_code", None), getattr(current, "status_code", None),
+                       getattr(current, "code", None)):
+            if isinstance(status, int) and not isinstance(status, bool) and status > 0:
+                return errors.cause_for_status(status)
+        if isinstance(current, (requests.ConnectionError, requests.Timeout, TimeoutError,
+                                ConnectionError)):
+            return "05"
+        current = current.__cause__ or current.__context__
+    return "99"
 
 
 def _batches(texts: list[str], size: int):
@@ -46,7 +73,7 @@ def _batches(texts: list[str], size: int):
 def _check_count(vectors: list, batch: list[str], provider_label: str) -> list:
     """Ensure the provider returned exactly one vector per input text."""
     if len(vectors) != len(batch):
-        raise EmbeddingError(f"{provider_label} returned an unexpected embedding count.")
+        raise EmbeddingError(f"{provider_label} returned an unexpected embedding count.", cause="07")
     return vectors
 
 
@@ -104,7 +131,7 @@ def _embed_openai(texts: list[str], model: str, settings: Settings) -> list[list
     """Embed with the OpenAI-compatible ``/embeddings`` endpoint, preserving input order."""
     api_key = embedding_api_key("openai", settings)
     if not api_key:
-        raise EmbeddingError("No OpenAI API key is configured for embeddings.")
+        raise EmbeddingError("No OpenAI API key is configured for embeddings.", cause="10")
     vectors: list[list[float]] = []
     for batch in _batches(texts, _OPENAI_BATCH):
         response = _post(
@@ -143,7 +170,7 @@ def _embed_gemini(texts: list[str], model: str, settings: Settings,
 
     api_key = embedding_api_key("gemini", settings)
     if not api_key:
-        raise EmbeddingError("No Gemini API key is configured for embeddings.")
+        raise EmbeddingError("No Gemini API key is configured for embeddings.", cause="10")
     client = genai.Client(api_key=api_key)
     config = types.EmbedContentConfig(
         task_type=task_type,
@@ -176,9 +203,9 @@ def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT",
     provider = settings.embedding_provider.lower()
     model = settings.resolved_embedding_model
     if provider not in {"openai", "gemini", "ollama"}:
-        raise EmbeddingError(f"Unsupported embedding provider: {provider}")
+        raise EmbeddingError(f"Unsupported embedding provider: {provider}", cause="08")
     if not model:
-        raise EmbeddingError(f"No embedding model configured for provider '{provider}'.")
+        raise EmbeddingError(f"No embedding model configured for provider '{provider}'.", cause="09")
     total_started = time.perf_counter()
     logger.info(
         "embedding.start provider=%s model=%s items=%s task=%s",
@@ -202,7 +229,8 @@ def embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT",
     except requests.HTTPError as exc:
         logger.exception("embedding.http_error provider=%s model=%s", provider, model)
         body = exc.response.text[:1000] if exc.response is not None else str(exc)
-        raise EmbeddingError(f"{provider} embeddings failed: {body}") from exc
+        raise EmbeddingError(f"{provider} embeddings failed: {body}", cause=_failure_cause(exc)) from exc
     except Exception as exc:
         logger.exception("embedding.error provider=%s model=%s", provider, model)
-        raise EmbeddingError(f"{provider} embedding request failed: {type(exc).__name__}: {exc}") from exc
+        raise EmbeddingError(f"{provider} embedding request failed: {type(exc).__name__}: {exc}",
+                             cause=_failure_cause(exc)) from exc

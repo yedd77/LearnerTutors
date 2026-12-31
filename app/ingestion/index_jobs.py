@@ -107,8 +107,10 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
 
     For a background request with the same content as an active job of this
     document, returns that job and ``created=False``. Otherwise any active runs
-    of the document are cancelled (the newest upload wins) and a new record is
-    created; only background records are written to disk. Raises JobQueueFull
+    of the document in the same course are cancelled (the newest upload wins)
+    and a new record is created; only background records are written to disk.
+    Runs of another course are left alone: that upload fails its own
+    course-ownership check (B0406) instead of aborting this course's run. Raises JobQueueFull
     when ``INDEXING_QUEUE_LIMIT`` background jobs are already waiting.
     """
     document_id = str(document_id)
@@ -124,6 +126,8 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
             if queued >= max(1, get_settings().indexing_queue_limit):
                 raise JobQueueFull()
         for record in active:
+            if record["course_id"] != int(course_id):
+                continue
             _cancel[record["job_id"]].set()
             logger.info("index_job.superseded job=%s document=%s", record["job_id"], document_id)
         now = _now()
@@ -131,7 +135,7 @@ def create(document_id: str, course_id: int, filename: str, sha256: str, *,
             "job_id": uuid.uuid4().hex, "document_id": document_id, "course_id": int(course_id),
             "filename": filename, "sha256": sha256, "background": background,
             "status": QUEUED, "stage": "queued", "progress": 0,
-            "error": None, "error_code": None, "result": None,
+            "error": None, "error_code": None, "code": None, "result": None,
             "created_at": now, "updated_at": now,
         }
         _jobs[record["job_id"]] = record
@@ -236,7 +240,7 @@ def recover_interrupted() -> int:
             if record["job_id"] in _jobs:
                 continue                     # a job of this process, still running
         record.update(status=FAILED, stage="interrupted", error=INTERRUPTED_MESSAGE,
-                      error_code=503, updated_at=_now())
+                      error_code=503, code="B0404-503", updated_at=_now())
         _save(record)
         recovered += 1
     if recovered:

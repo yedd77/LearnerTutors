@@ -331,18 +331,30 @@ def apply_tracing_policy(settings: "Settings | None" = None) -> None:
             os.environ[name] = "false"
 
 
+class CredentialKeyError(RuntimeError):
+    """The encryption key for stored provider credentials is missing, invalid or wrong.
+
+    ``app_code`` is B0101 (key missing or invalid) or B0102 (a stored credential
+    cannot be decrypted); see app/common/errors.py.
+    """
+
+    def __init__(self, message: str, app_code: str = "B0101"):
+        super().__init__(message)
+        self.app_code = app_code
+
+
 def _runtime_fernet() -> Fernet:
     """Build the Fernet cipher from RUNTIME_CONFIG_ENCRYPTION_KEY, or raise RuntimeError."""
     key = os.getenv("RUNTIME_CONFIG_ENCRYPTION_KEY", "").strip()
     if not key:
-        raise RuntimeError(
+        raise CredentialKeyError(
             "RUNTIME_CONFIG_ENCRYPTION_KEY is required to store provider credentials securely. "
             "Generate one with: python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
         )
     try:
         return Fernet(key.encode("ascii"))
     except (ValueError, UnicodeEncodeError) as exc:
-        raise RuntimeError("RUNTIME_CONFIG_ENCRYPTION_KEY must be a valid Fernet key.") from exc
+        raise CredentialKeyError("RUNTIME_CONFIG_ENCRYPTION_KEY must be a valid Fernet key.") from exc
 
 
 def encrypt_provider_secret(value: str) -> str:
@@ -355,8 +367,9 @@ def decrypt_provider_secret(value: str) -> str:
     try:
         return _runtime_fernet().decrypt(value.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError, UnicodeEncodeError) as exc:
-        raise RuntimeError(
-            "Stored provider credential cannot be decrypted. Check RUNTIME_CONFIG_ENCRYPTION_KEY."
+        raise CredentialKeyError(
+            "Stored provider credential cannot be decrypted. Check RUNTIME_CONFIG_ENCRYPTION_KEY.",
+            "B0102",
         ) from exc
 
 

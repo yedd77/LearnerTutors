@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import requests
-from fastapi import HTTPException
 from fastapi.responses import FileResponse
 
+from app.common import errors
+from app.common.errors import AppError
 from app.config import get_settings
 from app.providers import api_usage
 
@@ -48,16 +49,31 @@ def _build_prompt(question: str, answer: str, context: str) -> str:
     )
 
 
+class IllustrationError(RuntimeError):
+    """Image generation failed. ``app_code`` is A03 + cause (see app/common/errors.py), e.g. A0303."""
+
+    def __init__(self, message: str, cause: str = "99"):
+        super().__init__(message)
+        self.app_code = errors.provider_code("03", cause)
+
+
+def _request_cause(exc: BaseException) -> str:
+    """Cause for a failed image request: 05 for timeouts/connection errors, 07 for a bad response."""
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        return "05"
+    return "99" if isinstance(exc, requests.RequestException) else "07"
+
+
 def _selected_image_key(settings: Any) -> str:
     """Return the API key for the image provider: the image key, or the chat key if reuse is on."""
     provider = (settings.image_provider or "openai").lower()
     if provider not in {"openai", "gemini"}:
-        raise RuntimeError(f"Unsupported image generation provider: {provider}")
+        raise IllustrationError(f"Unsupported image generation provider: {provider}", "08")
 
     if settings.reuse_chat_api_key:
         if settings.llm_provider != provider:
-            raise RuntimeError(
-                "The chat API key can only be reused when chat and image providers match."
+            raise IllustrationError(
+                "The chat API key can only be reused when chat and image providers match.", "10"
             )
         key = settings.openai_api_key if provider == "openai" else settings.gemini_api_key
     else:
@@ -69,9 +85,9 @@ def _selected_image_key(settings: Any) -> str:
 
     if not key:
         credential_name = "OPENAI" if provider == "openai" else "GEMINI"
-        raise RuntimeError(
+        raise IllustrationError(
             f"No {credential_name} image API key is configured. Enter an image-provider key "
-            "or enable reuse of the matching chat-provider key."
+            "or enable reuse of the matching chat-provider key.", "10"
         )
     return key
 
@@ -80,7 +96,7 @@ def _generate_openai_image(prompt: str, settings: Any, api_key: str,
                            quality: str = "medium") -> bytes:
     """Generate a 1024x1024 PNG with the OpenAI images API and return its bytes."""
     if not settings.image_model:
-        raise RuntimeError("Image generation model is not configured in Moodle settings.")
+        raise IllustrationError("Image generation model is not configured in Moodle settings.", "09")
     try:
         response = requests.post(
             f"{settings.openai_base_url.rstrip('/')}/images/generations",
@@ -107,15 +123,16 @@ def _generate_openai_image(prompt: str, settings: Any, api_key: str,
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
         detail = exc.response.text[:800] if exc.response is not None else str(exc)
-        raise RuntimeError(f"OpenAI image generation returned HTTP {status}: {detail}") from exc
+        raise IllustrationError(f"OpenAI image generation returned HTTP {status}: {detail}",
+                                errors.cause_for_status(status if isinstance(status, int) else None)) from exc
     except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
-        raise RuntimeError(f"OpenAI image generation failed: {exc}") from exc
+        raise IllustrationError(f"OpenAI image generation failed: {exc}", _request_cause(exc)) from exc
 
 
 def _generate_gemini_image(prompt: str, settings: Any, api_key: str) -> bytes:
     """Generate an image with a Gemini image-capable model and return the first image's bytes."""
     if not settings.image_model:
-        raise RuntimeError("Image generation model is not configured in Moodle settings.")
+        raise IllustrationError("Image generation model is not configured in Moodle settings.", "09")
     try:
         from google import genai
         from google.genai import types
@@ -138,11 +155,14 @@ def _generate_gemini_image(prompt: str, settings: Any, api_key: str) -> bytes:
                     return image_data
                 if isinstance(image_data, str) and image_data:
                     return base64.b64decode(image_data, validate=True)
-        raise RuntimeError("Gemini returned no image data. Check that the selected model supports image output.")
+        raise IllustrationError("Gemini returned no image data. Check that the selected model supports "
+                                "image output.", "06")
     except RuntimeError:
         raise
     except Exception as exc:
-        raise RuntimeError(f"Gemini image generation failed: {type(exc).__name__}: {exc}") from exc
+        status = getattr(exc, "code", None)
+        cause = errors.cause_for_status(status) if isinstance(status, int) else "99"
+        raise IllustrationError(f"Gemini image generation failed: {type(exc).__name__}: {exc}", cause) from exc
 
 
 def _generate_image_bytes(question: str, answer: str, context: str) -> bytes:
@@ -156,7 +176,7 @@ def _generate_image_bytes(question: str, answer: str, context: str) -> bytes:
         return _generate_openai_image(prompt, settings, api_key)
     if provider == "gemini":
         return _generate_gemini_image(prompt, settings, api_key)
-    raise RuntimeError(f"Unsupported image generation provider: {provider}")
+    raise IllustrationError(f"Unsupported image generation provider: {provider}", "08")
 
 
 def check_image_generation(settings: Any) -> int:
@@ -174,16 +194,16 @@ def check_image_generation(settings: Any) -> int:
     elif provider == "gemini":
         image_bytes = _generate_gemini_image(prompt, settings, api_key)
     else:
-        raise RuntimeError(f"Unsupported image generation provider: {provider}")
+        raise IllustrationError(f"Unsupported image generation provider: {provider}", "08")
     if not image_bytes:
-        raise RuntimeError("Image provider returned an empty image.")
+        raise IllustrationError("Image provider returned an empty image.", "06")
     return len(image_bytes)
 
 
 def _store_image(image_bytes: bytes) -> str:
     """Save the PNG under a random ID and return a signed URL valid for IMAGE_TTL seconds."""
     if not image_bytes:
-        raise RuntimeError("Image provider returned an empty image.")
+        raise IllustrationError("Image provider returned an empty image.", "06")
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
     image_id = uuid.uuid4().hex
     (IMAGE_DIR / f"{image_id}.png").write_bytes(image_bytes)
@@ -200,16 +220,16 @@ def generate_illustration(question: str, answer: str, context: str) -> str:
 def serve_illustration(image_id: str, expires: int, signature: str) -> FileResponse:
     """Return the stored PNG if the signed URL is valid (404 unknown ID, 403 bad or expired link)."""
     if len(image_id) != 32 or any(c not in "0123456789abcdef" for c in image_id):
-        raise HTTPException(404, "Illustration not found.")
+        raise AppError("B0703", "Illustration not found.")
     now = int(time.time())
     if expires < now or expires > now + image_ttl_seconds() + 60:
-        raise HTTPException(403, "Illustration link expired.")
+        raise AppError("B0004", "Illustration link expired.")
     expected = _signature(image_id, expires)
     if not hmac.compare_digest(signature, expected):
-        raise HTTPException(403, "Invalid illustration signature.")
+        raise AppError("B0003", "Invalid illustration signature.")
     path = IMAGE_DIR / f"{image_id}.png"
     if not path.is_file():
-        raise HTTPException(404, "Illustration not found.")
+        raise AppError("B0703", "Illustration not found.")
     return FileResponse(path, media_type="image/png", filename="explanation.png")
 
 def cleanup_expired(now: float | None = None) -> int:
@@ -226,10 +246,10 @@ def cleanup_expired(now: float | None = None) -> int:
                 removed += 1
         except OSError:
             logger.warning(f"Failed to delete expired illustration {path}")
-        
-        if removed:
-            logger.info(f"Removed {removed} expired illustrations")
-        return removed
+
+    if removed:
+        logger.info(f"Removed {removed} expired illustrations")
+    return removed
 
 
 async def generate_illustration_async(question: str, answer: str, context: str) -> str:

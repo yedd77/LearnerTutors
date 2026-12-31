@@ -12,6 +12,9 @@ from typing import Annotated
 from pydantic import BaseModel
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 
+from app.common import errors
+from app.common.errors import AppError
+
 from app.config import get_settings
 from app.schemas import DeleteResponse, ExamBlueprintSummary, IndexJobResponse, IndexResponse
 from app.security import RequireApiKey
@@ -60,7 +63,7 @@ def _read_upload(file: UploadFile, filename: str) -> bytes:
     without loading them fully into memory.
     """
     if Path(filename).suffix.lower() not in SUPPORTED_EXTENSIONS:
-        raise HTTPException(415, "Unsupported file type.")
+        raise AppError("B0301", "Unsupported file type.")
 
     max_mb = get_settings().max_upload_mb
     max_bytes = max_mb * 1024 * 1024
@@ -70,16 +73,16 @@ def _read_upload(file: UploadFile, filename: str) -> bytes:
         try:
             declared_size = int(content_length)
         except ValueError as exc:
-            raise HTTPException(400, "Invalid Content-Length header.") from exc
+            raise AppError("B0302", "Invalid Content-Length header.") from exc
         if declared_size > max_bytes:
-            raise HTTPException(413, f"File exceeds {max_mb} MB.")
+            raise AppError("B0303", f"File exceeds {max_mb} MB.")
 
     content = file.file.read(max_bytes + 1)
     file.file.close()
     if len(content) > max_bytes:
-        raise HTTPException(413, f"File exceeds {max_mb} MB.")
+        raise AppError("B0303", f"File exceeds {max_mb} MB.")
     if not content:
-        raise HTTPException(400, "Uploaded file is empty.")
+        raise AppError("B0304", "Uploaded file is empty.")
     return content
 
 
@@ -125,7 +128,7 @@ def index_upload(
                           retrieval_enabled, generate_suggestions, role, started)
     except index_jobs.IndexCancelled as exc:
         logger.info("document.index.cancelled document=%s course=%s", document_id, course_id)
-        raise HTTPException(409, CANCELLED_MESSAGE) from exc
+        raise AppError("B0403", CANCELLED_MESSAGE) from exc
     finally:
         index_jobs.finish(run["job_id"])
 
@@ -139,13 +142,13 @@ def _index_role(visibility: str | None, document_role: str | None) -> str:
     # visibility: an omitted value used to mean "personal", so silently treating
     # it as course-wide could expose a student's file to the whole course.
     if visibility != "course":
-        raise HTTPException(
-            400,
+        raise AppError(
+            "B0305",
             "Personal document uploads are not supported; visibility must be 'course'.",
         )
     role = document_role or blueprints.COURSE_MATERIAL_ROLE
     if role not in blueprints.DOCUMENT_ROLES:
-        raise HTTPException(400, "document_role must be 'course_material' or 'past_exam'.")
+        raise AppError("B0305", "document_role must be 'course_material' or 'past_exam'.")
     return role
 
 
@@ -153,7 +156,7 @@ def _check_document_course(document_id: str, course_id: int) -> None:
     """409 when ``document_id`` is already a past paper of another course."""
     other_course = blueprints.document_course(document_id)
     if other_course is not None and other_course != course_id:
-        raise HTTPException(409, f"Document '{document_id}' belongs to another course.")
+        raise AppError("B0406", f"Document '{document_id}' belongs to another course.")
 
 
 @router.post("/index-jobs", response_model=IndexJobResponse, status_code=202)
@@ -184,7 +187,7 @@ def queue_index_job(
         record, created = index_jobs.create(document_id, course_id, filename,
                                             blueprints.content_hash(content), background=True)
     except index_jobs.JobQueueFull as exc:
-        raise HTTPException(429, "The indexing queue is full. Try again in a few minutes.") from exc
+        raise AppError("B0401", "The indexing queue is full. Try again in a few minutes.") from exc
     logger.info("document.index_job.%s job=%s document=%s course=%s filename=%s role=%s",
                 "queued" if created else "reused", record["job_id"], document_id, course_id, filename, role)
     if created:
@@ -203,7 +206,7 @@ def index_job_status(job_id: str, course_id: Annotated[int, Query(gt=0)]):
     """
     record = index_jobs.get(job_id, course_id)
     if record is None:
-        raise HTTPException(404, "Indexing job not found in this course.")
+        raise AppError("B0402", "Indexing job not found in this course.")
     return IndexJobResponse(**record)
 
 
@@ -226,17 +229,22 @@ def _background_index(job_id: str, document_id: str, course_id: int, owner_id: i
     except index_jobs.IndexCancelled:
         logger.info("document.index_job.cancelled job=%s document=%s", job_id, document_id)
         index_jobs.update(job_id, status=index_jobs.CANCELLED, stage="cancelled",
-                          error=CANCELLED_MESSAGE, error_code=409)
+                          error=CANCELLED_MESSAGE, error_code=409, code=errors.full_code("B0403", 409))
     except HTTPException as exc:
         # These details are the same safe messages the synchronous endpoint returns.
+        code = exc.code if isinstance(exc, AppError) else errors.UNCLASSIFIED
         logger.info("document.index_job.failed job=%s document=%s code=%s", job_id, document_id,
-                    exc.status_code)
+                    errors.full_code(code, exc.status_code))
         index_jobs.update(job_id, status=index_jobs.FAILED, stage="failed",
-                          error=str(exc.detail), error_code=exc.status_code)
-    except Exception:
+                          error=str(exc.detail), error_code=exc.status_code,
+                          code=errors.full_code(code, exc.status_code))
+    except Exception as exc:
         logger.exception("document.index_job.error job=%s document=%s", job_id, document_id)
+        code = errors.code_for_exception(exc, "B0499", store_default="B0503")
+        status = errors.status_for(code)        # what the synchronous endpoint returns for it
         index_jobs.update(job_id, status=index_jobs.FAILED, stage="failed",
-                          error="Indexing failed. Check the backend logs for details.", error_code=500)
+                          error="Indexing failed. Check the backend logs for details.", error_code=status,
+                          code=errors.full_code(code, status))
     else:
         index_jobs.update(job_id, status=index_jobs.READY, stage="done", progress=100,
                           result=result.model_dump(mode="json"))
@@ -414,10 +422,10 @@ def _run_index_impl(job_id: str, document_id: str, course_id: int, owner_id: int
         )
     except DocumentParseError as exc:
         logger.warning("document.parse.error document=%s filename=%s error=%s", document_id, filename, exc)
-        raise HTTPException(422, str(exc)) from exc
+        raise AppError(exc.app_code, str(exc)) from exc
 
     if len(chunks) > s.max_chunks:
-        raise HTTPException(413, f"File produces more than {s.max_chunks} chunks.")
+        raise AppError("B0309", f"File produces more than {s.max_chunks} chunks.")
 
     # Figures are optional: every failure below is logged and never fails indexing.
     # They are staged (not yet visible) and analysed before the text is embedded;
@@ -451,21 +459,29 @@ def _run_index_impl(job_id: str, document_id: str, course_id: int, owner_id: int
                 raise
             except DocumentCourseConflictError as exc:
                 logger.warning("document.index.conflict document=%s course=%s error=%s", document_id, course_id, exc)
-                raise HTTPException(409, str(exc)) from exc
+                raise AppError("B0406", str(exc)) from exc
             except Exception as exc:
                 logger.exception("document.vector_index.error document=%s course=%s", document_id, course_id)
                 # The failed reindex removed the old chunks; remove the old images too.
                 _drop_images(course_id, document_id)
-                # Details (provider response bodies, store errors) are logged above, not returned.
-                raise HTTPException(502, "Indexing failed. Check the backend logs for details.") from exc
+                # Details (provider response bodies, store errors) are logged above, not returned;
+                # the code names the cause (embedding provider, vector store, disk).
+                code = errors.code_for_exception(exc, "B0499", store_default="B0503")
+                raise AppError(code, "Indexing failed. Check the backend logs for details.") from exc
 
             logger.info(
                 "document.vector_index.finish document=%s indexed_chunks=%s duration_ms=%.2f",
                 document_id, count, (time.perf_counter() - index_started) * 1000,
             )
             # The document is course material now; it no longer shapes /exam papers.
-            if blueprints.delete_blueprint(course_id, document_id):
-                logger.info("document.exam_blueprint.removed document=%s reason=role_changed", document_id)
+            try:
+                if blueprints.delete_blueprint(course_id, document_id):
+                    logger.info("document.exam_blueprint.removed document=%s reason=role_changed",
+                                document_id)
+            except Exception as exc:
+                logger.exception("document.exam_blueprint.remove_error document=%s", document_id)
+                code = errors.code_for_exception(exc, "B0499", store_default="B0503")
+                raise AppError(code, "Indexing failed. Check the backend logs for details.") from exc
 
             # Figures are optional: a failure is logged and never fails indexing.
             stage("images", 90)
@@ -530,13 +546,13 @@ def _index_past_exam(job_id: str, document_id: str, course_id: int, filename: st
     """
     indexed_course = document_course(document_id)
     if indexed_course is not None and indexed_course != course_id:
-        raise HTTPException(409, f"Document '{document_id}' belongs to another course.")
+        raise AppError("B0406", f"Document '{document_id}' belongs to another course.")
     index_jobs.update(job_id, stage="extracting", progress=10)
     try:
         sections = extract_sections(filename, content)
     except DocumentParseError as exc:
         logger.warning("document.parse.error document=%s filename=%s error=%s", document_id, filename, exc)
-        raise HTTPException(422, str(exc)) from exc
+        raise AppError(exc.app_code, str(exc)) from exc
 
     sha256 = blueprints.content_hash(content)
     blueprint = blueprints.stored_blueprint(course_id, document_id, sha256)
@@ -548,11 +564,12 @@ def _index_past_exam(job_id: str, document_id: str, course_id: int, filename: st
             blueprint = blueprints.analyse_paper(filename, sections)
         except blueprints.NotAnExamPaper as exc:
             logger.info("document.exam_blueprint.not_exam document=%s", document_id)
-            raise HTTPException(422, "This document does not look like an exam paper, "
-                                     "so no exam structure was saved.") from exc
-        except (ProviderError, ValueError):
+            raise AppError("B0310", "This document does not look like an exam paper, "
+                                    "so no exam structure was saved.") from exc
+        except (ProviderError, ValueError) as exc:
             logger.exception("document.exam_blueprint.error document=%s", document_id)
-            raise HTTPException(502, "Exam structure analysis failed. Please try again later.")
+            raise AppError(errors.code_for_exception(exc, "A0407"),
+                           "Exam structure analysis failed. Please try again later.") from exc
         logger.info("document.exam_blueprint.analysed document=%s sections=%s questions=%s "
                     "duration_ms=%.2f", document_id, len(blueprint.sections),
                     blueprint.question_count(), (time.perf_counter() - analysis_started) * 1000)
@@ -564,7 +581,7 @@ def _index_past_exam(job_id: str, document_id: str, course_id: int, filename: st
         try:
             blueprints.save_blueprint(course_id, document_id, filename, sha256, blueprint, enabled)
         except blueprints.BlueprintConflict as exc:
-            raise HTTPException(409, str(exc)) from exc
+            raise AppError("B0407", str(exc)) from exc
         # A past paper must never be searchable: drop any earlier course-material copy.
         removed = delete_document(document_id, course_id)
         document_images.delete_document_images(course_id, document_id)
@@ -602,7 +619,7 @@ def regenerate_suggestions(
     except DocumentParseError as exc:
         logger.warning("document.suggestions.parse_error document=%s filename=%s error=%s",
                        document_id, filename, exc)
-        raise HTTPException(422, str(exc)) from exc
+        raise AppError(exc.app_code, str(exc)) from exc
 
     suggestions = generate_document_suggestions(filename, sections)
     logger.info(
@@ -627,24 +644,29 @@ def generate_one_suggestion(
     validation failures return 502.
     """
     if slot < 1 or slot > 3:
-        raise HTTPException(422, "slot must be between 1 and 3.")
+        raise AppError("B0904", "slot must be between 1 and 3.")
 
     filename = _upload_filename(file)
     content = _read_upload(file, filename)
 
+    # Bad client input is a 422; it used to come back as a 502 with the JSON parser's text.
+    try:
+        existing = json.loads(existing_suggestions or "[]")
+    except ValueError:
+        existing = None
+    if not isinstance(existing, list) or not all(isinstance(item, str) for item in existing):
+        raise AppError("B0904", "existing_suggestions must be a JSON array of strings.")
+
     try:
         sections = extract_sections(filename, content)
-        existing = json.loads(existing_suggestions or "[]")
-        if not isinstance(existing, list) or not all(isinstance(item, str) for item in existing):
-            raise ValueError("existing_suggestions must be a JSON array of strings.")
         suggestion = generate_one_document_suggestion(filename, sections, existing)
     except DocumentParseError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except (ValueError, TypeError) as exc:
-        raise HTTPException(502, f"Suggestion generation failed: {exc}") from exc
+        raise AppError(exc.app_code, str(exc)) from exc
     except Exception as exc:
+        # The model's output or the provider failed; the reason stays in the log, not the response.
         logger.exception("Single suggestion generation failed for document %s slot %s", document_id, slot)
-        raise HTTPException(502, "Suggestion generation failed. Please try again later.") from exc
+        code = errors.code_for_exception(exc, "A0007" if isinstance(exc, (ValueError, TypeError)) else "A0099")
+        raise AppError(code, "Suggestion generation failed. Please try again later.") from exc
 
     return {"document_id": document_id, "slot": slot, "suggestion": suggestion}
 
@@ -666,9 +688,10 @@ def remove_document(document_id: str, course_id: int):
             had_blueprint = blueprints.delete_blueprint(course_id, document_id)
     except Exception as exc:
         logger.exception("document.delete.error document=%s course=%s", document_id, course_id)
-        raise HTTPException(500, "Deletion failed. Check the backend logs for details.") from exc
+        code = errors.code_for_exception(exc, "B0902", store_default="B0504")
+        raise AppError(code, "Deletion failed. Check the backend logs for details.") from exc
     if count == 0 and not had_blueprint:
-        raise HTTPException(404, "Document not found in this course.")
+        raise AppError("B0901", "Document not found in this course.")
     return DeleteResponse(document_id=document_id, deleted_chunks=count, status="deleted")
 
 
@@ -696,12 +719,13 @@ def toggle_retrieval(
         is_paper = blueprints.set_enabled(course_id, document_id, request.enabled)
     except Exception as exc:
         logger.exception("Retrieval toggle failed for document %s in course %s: %s", document_id, course_id, exc)
-        raise HTTPException(
-            500,
+        code = errors.code_for_exception(exc, "B0903", store_default="B0503")
+        raise AppError(
+            code,
             f"Failed to update retrieval setting. Please try again later",
         ) from exc
     if count == 0 and not is_paper:
-        raise HTTPException(404, "Document not found in this course.")
+        raise AppError("B0901", "Document not found in this course.")
 
     return {
         "document_id": document_id,

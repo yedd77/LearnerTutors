@@ -17,9 +17,11 @@ extraction need a reindex of the file, since the original file is not kept.
 import logging
 import time
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Query
 from fastapi.responses import FileResponse
 
+from app.common import errors
+from app.common.errors import AppError
 from app.schemas import IndexJobResponse
 from app.security import RequireApiKey
 from app.providers import api_usage
@@ -43,7 +45,7 @@ def image_diagnostics(
     404 when the document has no image manifest in this course. No storage paths."""
     report = document_images.diagnostics(course_id, document_id)
     if report is None:
-        raise HTTPException(404, "No image information for this document in this course.")
+        raise AppError("B0703", "No image information for this document in this course.")
     return report
 
 
@@ -173,11 +175,15 @@ def _background_refresh(job_id: str, course_id: int, document_id: str) -> None:
     except index_jobs.IndexCancelled:
         index_jobs.update(job_id, status=index_jobs.CANCELLED, stage="cancelled",
                           error="The image refresh was cancelled by a newer upload or a delete.",
-                          error_code=409)
-    except Exception:
+                          error_code=409, code=errors.full_code("B0403", 409))
+    except Exception as exc:
         logger.exception("document_images.refresh.error job=%s document=%s", job_id, document_id)
+        # The code names the cause (provider, vector store, disk); the message stays generic.
+        code = errors.code_for_exception(exc, "B0706", store_default="B0503")
+        status = errors.status_for(code)
         index_jobs.update(job_id, status=index_jobs.FAILED, stage="failed",
-                          error="Image refresh failed. Check the backend logs for details.", error_code=500)
+                          error="Image refresh failed. Check the backend logs for details.", error_code=status,
+                          code=errors.full_code(code, status))
     else:
         logger.info("document_images.refresh.finish job=%s document=%s result=%s duration_ms=%.0f",
                     job_id, document_id, result, (time.perf_counter() - started) * 1000)
@@ -198,15 +204,15 @@ def refresh_document_images(
     already running for the document is returned instead of a second one.
     """
     if document_images.read_manifest(course_id, document_id) is None:
-        raise HTTPException(404, "No stored images for this document in this course.")
+        raise AppError("B0703", "No stored images for this document in this course.")
     marker = "image-refresh:" + image_descriptions.vision_id(image_descriptions.vision_selection())
     active = index_jobs.active_runs(document_id)
     if any(run["sha256"] != marker for run in active):
-        raise HTTPException(409, "The document is being indexed; refresh its images afterwards.")
+        raise AppError("B0405", "The document is being indexed; refresh its images afterwards.")
     try:
         record, created = index_jobs.create(document_id, course_id, "images", marker, background=True)
     except index_jobs.JobQueueFull as exc:
-        raise HTTPException(429, "The indexing queue is full. Try again in a few minutes.") from exc
+        raise AppError("B0401", "The indexing queue is full. Try again in a few minutes.") from exc
     if created:
         index_jobs.submit(record["job_id"], lambda: _background_refresh(record["job_id"], course_id, document_id))
     logger.info("document_images.refresh.%s job=%s document=%s course=%s",
@@ -224,6 +230,6 @@ def read_document_image(
     path = document_images.image_path(image_id, course_id, document_id, vector_store.document_visible)
     if path is None:
         logger.info("document_image.not_found course=%s", course_id)
-        raise HTTPException(404, "Image not found.")
+        raise AppError("B0703", "Image not found.")
     return FileResponse(path, media_type="image/png", filename=f"{image_id}.png",
                         headers={"Cache-Control": "private, no-store"})

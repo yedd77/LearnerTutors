@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 from app.config import get_settings
 from app.schemas import ChatRequest, ChatResponse, DownloadItem, ImageItem, PendingAction
 from app.security import RequireApiKey
-from app.common import pending_actions, temp_files
+from app.common import errors, pending_actions, temp_files
+from app.common.errors import AppError
 from app.providers import api_usage, llm_provider
 from app.retrieval import retrieval
 from app.tools import exam_paper as exams
@@ -83,8 +84,10 @@ async def _illustrate(route: RouteResult, question: str, answer: str, context: s
         url = await generate_illustration_async(question=question, answer=answer, context=context)
     except asyncio.CancelledError:
         raise
-    except Exception:
-        logger.exception("chat.illustration.error id=%s", request_id)
+    except Exception as exc:
+        # Best effort: the code (A03xx) goes to the log only; the text answer is still returned.
+        logger.exception("chat.illustration.error id=%s code=%s", request_id,
+                         errors.code_for_exception(exc, "A0399"))
         return None
     logger.info(
         "chat.illustration.finish id=%s duration_ms=%.2f",
@@ -299,11 +302,15 @@ async def _ask(request: ChatRequest, http_request: Request):
             expanded = True
         else:
             route_started = time.perf_counter()
-            route = route_message(
-                request.question,
-                requested_tool_id=request.tool_id,
-                disabled_tools=request.disabled_tools,
-            )
+            try:
+                route = route_message(
+                    request.question,
+                    requested_tool_id=request.tool_id,
+                    disabled_tools=request.disabled_tools,
+                )
+            except ValueError as exc:
+                # Unknown or removed tool_id from Moodle: a clean 422 with the tool name.
+                raise AppError("B0202", str(exc)) from exc
             logger.info(
                 "chat.route id=%s tool=%s explicit=%s duration_ms=%.2f",
                 request_id,
@@ -318,9 +325,9 @@ async def _ask(request: ChatRequest, http_request: Request):
             return ChatResponse(answer=disabled_message(route.tool), sources=[])
         question = route.question.strip()
         if not question:
-            raise HTTPException(
-                status_code=422,
-                detail="Enter a request after selecting the command, e.g. /exam Create 10 questions.",
+            raise AppError(
+                "B0203",
+                "Enter a request after selecting the command, e.g. /exam Create 10 questions.",
             )
 
         history = [item.model_dump() for item in request.history]
@@ -430,10 +437,10 @@ async def _ask(request: ChatRequest, http_request: Request):
     except ProviderError as exc:
         logger.exception("chat.provider_error id=%s", request_id)
         # The full message (upstream body, SDK text) is in the log above, not the response.
-        raise HTTPException(502, exc.public_message) from exc
-    except ValueError as exc:
-        logger.warning("chat.validation_error id=%s error=%s", request_id, exc)
-        raise HTTPException(422, str(exc)) from exc
+        raise AppError(exc.app_code, exc.public_message) from exc
     except Exception as exc:
+        # Includes ValueErrors from deeper code (e.g. a rejected vector-store filter): they used
+        # to return their raw text as a 422. Known input errors are raised as AppError above.
         logger.exception("chat.error id=%s", request_id)
-        raise HTTPException(500, f"RAG request failed (request {request_id}).") from exc
+        code = errors.code_for_exception(exc, "B0299", store_default="B0502")
+        raise AppError(code, f"RAG request failed (request {request_id}).") from exc

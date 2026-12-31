@@ -359,7 +359,8 @@ def _judge_vision(question: str, entry: dict, png: bytes, selection: tuple[str, 
             return image_descriptions.parse_json(text, FigureJudgement)
         except (ValueError, ValidationError):
             if attempt:
-                raise llm_provider.ProviderError("vision judge returned malformed output")
+                raise llm_provider.ProviderError("vision judge returned malformed output",
+                                                 cause="07", subsystem="02")
             prompt += "\n\nReply with the JSON object only."
     raise AssertionError("unreachable")
 

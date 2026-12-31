@@ -54,7 +54,15 @@ _MAX_FIGURES_PER_PAGE = 10
 
 
 class DocumentParseError(ValueError):
-    """The file could not be read, is too long, or contains no extractable text."""
+    """The file could not be read, is too long, or contains no extractable text.
+
+    ``app_code`` is the error code (see app/common/errors.py): B0306 parse
+    failure, B0307 page limit, B0308 no text, B0301 unsupported type.
+    """
+
+    def __init__(self, message: str, app_code: str = "B0306"):
+        super().__init__(message)
+        self.app_code = app_code
 
 
 class _Images:
@@ -455,7 +463,7 @@ def _pdf_sections(pdf, max_pages: int, images: _Images) -> list[dict]:
     sizes: Counter = Counter()
     for n, page in enumerate(pdf, 1):
         if n > max_pages:
-            raise DocumentParseError(f"PDF exceeds the {max_pages}-page limit.")
+            raise DocumentParseError(f"PDF exceeds the {max_pages}-page limit.", "B0307")
         # ("text", line, size, bbox) | ("text", "", 0.0, None) block boundary | ("image", block)
         items: list[tuple] = []
         page_blocks = page.get_text("dict").get("blocks", [])
@@ -757,7 +765,7 @@ def extract_document(filename: str, content: bytes) -> tuple[list[dict], list[di
     """
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
-        raise DocumentParseError("Supported formats: PDF, DOCX, PPTX, TXT, MD.")
+        raise DocumentParseError("Supported formats: PDF, DOCX, PPTX, TXT, MD.", "B0301")
     settings = get_settings()
     images = _Images()
     sections = []
@@ -779,7 +787,7 @@ def extract_document(filename: str, content: bytes) -> tuple[list[dict], list[di
         raise DocumentParseError(f"Could not parse '{filename}': {exc}") from exc
     if not any(section["text"] for section in sections):
         if ext != ".pdf":
-            raise DocumentParseError("No extractable text found.")
+            raise DocumentParseError("No extractable text found.", "B0308")
         raise DocumentParseError("No extractable text found. Scanned PDFs are not supported "
-                                 "(no OCR); upload a PDF with selectable text.")
+                                 "(no OCR); upload a PDF with selectable text.", "B0308")
     return sections, images.skipped

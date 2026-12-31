@@ -85,6 +85,8 @@ def test_parse_failure_is_reported_in_the_job(client, auth):
     job_id = queue(client, auth, content=b"   \n\t ").json()["job_id"]
     done = wait_done(client, auth, job_id)
     assert done["status"] == "failed" and done["error_code"] == 422
+    assert done["code"] == "B0308-422"
+    assert done["display"] == "Backend returned error code B0308-422"
 
 
 def test_embedding_failure_is_reported_without_internal_details(client, auth, monkeypatch):
@@ -94,6 +96,7 @@ def test_embedding_failure_is_reported_without_internal_details(client, auth, mo
     monkeypatch.setattr(documents_api, "index_document", boom)
     done = wait_done(client, auth, queue(client, auth).json()["job_id"])
     assert done["status"] == "failed" and done["error_code"] == 502
+    assert done["code"] == "B0499-502"
     assert "secret-body" not in done["error"]
 
 
@@ -130,6 +133,7 @@ def test_delete_cancels_a_running_job_and_nothing_is_recreated(client, auth, gat
     worker.join(10)
     done = wait_done(client, auth, job_id)
     assert done["status"] == "cancelled" and done["error_code"] == 409
+    assert done["code"] == "B0403-409"
     assert deleted["response"].status_code == 404      # nothing had been written yet
     assert vs.search_course("photosynthesis", 1, True, 5) == []
 
@@ -172,6 +176,7 @@ def test_interrupted_jobs_are_marked_failed_at_startup(client, auth):
     assert index_jobs.recover_interrupted() == 1
     body = status(client, auth, job_id).json()
     assert body["status"] == "failed" and body["stage"] == "interrupted" and body["error_code"] == 503
+    assert body["code"] == "B0404-503"
 
 
 def test_finished_job_records_expire(client, auth, configure):

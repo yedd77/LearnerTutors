@@ -684,7 +684,7 @@ def image_path(image_id: str, course_id: int, document_id: str, document_visible
 _DIAGNOSTIC_FIELDS = (
     "image_id", "page", "method", "bbox", "page_share", "anchor", "width", "height",
     "original_width", "original_height", "occurrences", "caption", "heading", "text_before",
-    "text_after", "vision_status", "vision_error", "vision", "description", "interpretation",
+    "text_after", "vision_status", "vision_error", "vision_error_code", "vision", "description", "interpretation",
     "image_type", "main_subject", "visible_text", "relationships", "educational_purpose",
     "classification", "confidence", "indexed", "content_hash", "vision_source",
     "generated_caption", "elements", "context_used", "sufficient_context", "readable",
