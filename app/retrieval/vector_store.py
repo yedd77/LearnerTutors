@@ -873,6 +873,56 @@ def get_image_collection():
         return _image_collection
 
 
+def _app_collections() -> list:
+    """Every text and image collection this app created, under any embedding identity.
+
+    Collections are named ``<chroma_collection[:25]>_<provider>_<model>_<hash>`` (image
+    collections add ``_img``); older ones keep the names of the identity they were made for.
+    Collections of other applications sharing the Chroma path are never returned.
+    """
+    _open_text_collection()                  # opens the client
+    prefix = get_settings().chroma_collection[:25]
+    found = []
+    for item in _client.list_collections():
+        name = item if isinstance(item, str) else item.name
+        if name == prefix or name.startswith(prefix + "_"):
+            found.append(_client.get_collection(name) if isinstance(item, str) else item)
+    return found
+
+
+def course_document_ids(course_id: int) -> set[str]:
+    """Document ids with chunks or image records of this course, in any collection."""
+    ids: set[str] = set()
+    for collection in _app_collections():
+        found = collection.get(where={"course_id": int(course_id)}, include=["metadatas"])
+        ids.update(str(m["document_id"]) for m in found.get("metadatas") or [] if m and m.get("document_id"))
+    return ids
+
+
+def delete_course(course_id: int) -> dict:
+    """Delete every chunk and image record of a course from every collection.
+
+    Matches on ``course_id`` only, so chunks of documents Moodle no longer knows
+    go too. Returns ``chunks`` (text), ``image_records`` and ``document_ids``.
+    """
+    chunks = image_records = 0
+    document_ids: set[str] = set()
+    for collection in _app_collections():
+        found = collection.get(where={"course_id": int(course_id)}, include=["metadatas"])
+        ids = found.get("ids", [])
+        if not ids:
+            continue
+        document_ids.update(str(m["document_id"]) for m in found.get("metadatas") or []
+                            if m and m.get("document_id"))
+        collection.delete(ids=ids)
+        if collection.name.endswith("_img"):
+            image_records += len(ids)
+        else:
+            chunks += len(ids)
+    keyword_index.invalidate_course(course_id)
+    return {"chunks": chunks, "image_records": image_records, "document_ids": document_ids}
+
+
 def _image_where(document_id: str, course_id: int) -> dict:
     return {"$and": [{"document_id": str(document_id)}, {"course_id": int(course_id)}]}
 

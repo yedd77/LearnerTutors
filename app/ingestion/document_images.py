@@ -189,6 +189,36 @@ def delete_document_images(course_id: int, document_id: str) -> None:
     shutil.rmtree(_folder(course_id, document_id), ignore_errors=True)
 
 
+def delete_course_images(course_id: int, document_ids: set[str] | None = None) -> dict:
+    """Remove every stored image folder of a course; return ``images`` and ``document_ids``.
+
+    Folder names are hashes, so folders are found through their manifest's
+    ``course_id``. Folders of the given ``document_ids`` are removed too (with their
+    staging folders), in case a manifest is missing or unreadable. Other courses'
+    folders are never touched: a folder is removed only when its manifest names
+    this course or its name is this course's hash of a known document id.
+    """
+    images, found_ids = 0, set()
+    if not IMAGE_ROOT.is_dir():
+        return {"images": 0, "document_ids": found_ids}
+    known = {_folder(course_id, document_id).name: str(document_id) for document_id in document_ids or ()}
+    for folder in [p for p in IMAGE_ROOT.iterdir() if p.is_dir()]:
+        owner = known.get(folder.name.split(".")[0])
+        if owner is None:
+            try:
+                data = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or data.get("course_id") != int(course_id):
+                continue
+            owner = str(data.get("document_id") or "")
+        images += sum(1 for path in folder.glob("*.png"))
+        shutil.rmtree(folder, ignore_errors=True)
+        if owner:
+            found_ids.add(owner)
+    return {"images": images, "document_ids": found_ids}
+
+
 def _clean(text: str) -> str:
     return " ".join((text or "").split())
 

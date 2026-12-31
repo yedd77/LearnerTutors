@@ -258,6 +258,26 @@ class ExamBlueprintSummary(BaseModel):
 IndexResponse.model_rebuild()  # resolve the ExamBlueprintSummary forward reference
 
 
+class CourseDataDeleteResponse(BaseModel):
+    """Result of ``DELETE /courses/{course_id}/data``: what was removed for the course.
+
+    ``deleted_documents`` counts distinct document ids that had anything removed in
+    any store. ``deleted_chunks`` are text chunks and ``deleted_image_records`` image
+    search records, across every embedding collection; ``deleted_images`` are stored
+    figure files. A course with nothing stored returns all zeros.
+    """
+    course_id: int
+    status: Literal["deleted"] = "deleted"
+    deleted_documents: int = 0
+    deleted_chunks: int = 0
+    deleted_image_records: int = 0
+    deleted_images: int = 0
+    deleted_blueprints: int = 0
+    cancelled_jobs: int = 0
+    deleted_job_records: int = 0
+    deleted_generated_files: int = 0
+
+
 class DeleteResponse(BaseModel):
     """Result of deleting a document's vectors."""
     document_id: str

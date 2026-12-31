@@ -126,6 +126,7 @@ _BACKEND = [
     ("B0902", 500, "Deletion failed"),
     ("B0903", 500, "Retrieval toggle failed"),
     ("B0904", 422, "Suggestion request invalid"),
+    ("B0905", 500, "Course data deletion failed"),
     # B99 safety net: an error raised without a code
     ("B9999", None, "Error raised without a code"),
 ]

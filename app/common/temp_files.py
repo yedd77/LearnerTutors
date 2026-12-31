@@ -109,6 +109,21 @@ def _delete(file_id: str, record: dict | None) -> None:
             logger.warning("generated_file.delete_failed id=%s path=%s", file_id, path.name)
 
 
+def delete_course_files(course_id: int) -> int:
+    """Remove every generated file of a course (all users, expired or not); return how many."""
+    if not GENERATED_DIR.is_dir():
+        return 0
+    removed = 0
+    for record_path in GENERATED_DIR.glob("*.json"):
+        record = _read_record(record_path.stem)
+        if record is not None and record.get("course_id") == int(course_id):
+            _delete(record_path.stem, record)
+            removed += 1
+    if removed:
+        logger.info("generated_file.course_deleted course=%s removed=%s", course_id, removed)
+    return removed
+
+
 def open_for(file_id: str, *, course_id: int, user_id: int,
              now: float | None = None) -> tuple[Path, dict]:
     """Return ``(path, record)`` if this course and user own an unexpired file.

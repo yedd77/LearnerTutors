@@ -158,6 +158,11 @@ def update(job_id: str, **fields: Any) -> None:
         snapshot = dict(record)
     if snapshot["background"]:
         _save(snapshot)
+        with _lock:
+            gone = job_id not in _jobs
+        if gone:
+            # Deleted while it was being written (delete_course_records): don't leave it behind.
+            _path(job_id).unlink(missing_ok=True)
 
 
 def finish(job_id: str) -> None:
@@ -215,6 +220,53 @@ def cancel_document(document_id: str, course_id: int) -> int:
     if cancelled:
         logger.info("index_job.cancelled document=%s course=%s runs=%s", document_id, course_id, cancelled)
     return cancelled
+
+
+def cancel_course(course_id: int) -> int:
+    """Cancel every queued or running run of a course (any document); return how many."""
+    cancelled = 0
+    with _lock:
+        for record in _jobs.values():
+            if (record["course_id"] == int(course_id) and record["status"] in ACTIVE_STATUSES
+                    and record["job_id"] in _cancel and not _cancel[record["job_id"]].is_set()):
+                _cancel[record["job_id"]].set()
+                cancelled += 1
+    if cancelled:
+        logger.info("index_job.course_cancelled course=%s runs=%s", course_id, cancelled)
+    return cancelled
+
+
+def course_document_ids(course_id: int) -> set[str]:
+    """Document ids of this course's job records (in memory and on disk)."""
+    with _lock:
+        ids = {str(r["document_id"]) for r in _jobs.values() if r["course_id"] == int(course_id)}
+    if JOB_ROOT.exists():
+        for path in JOB_ROOT.glob("*.json"):
+            record = _load(path.stem)
+            if record is not None and record.get("course_id") == int(course_id):
+                ids.add(str(record.get("document_id")))
+    return ids
+
+
+def delete_course_records(course_id: int) -> int:
+    """Remove every job record of a course, finished or not; return how many.
+
+    The in-memory entries go too, so a cancelled run still winding down cannot
+    write its record back (``update`` ignores unknown jobs). Its cancel flag stays
+    set until the run finishes.
+    """
+    removed: set[str] = set()
+    with _lock:
+        for job_id in [job_id for job_id, r in _jobs.items() if r["course_id"] == int(course_id)]:
+            _jobs.pop(job_id, None)
+            removed.add(job_id)
+    if JOB_ROOT.exists():
+        for path in JOB_ROOT.glob("*.json"):
+            record = _load(path.stem)
+            if record is not None and record.get("course_id") == int(course_id):
+                path.unlink(missing_ok=True)
+                removed.add(path.stem)
+    return len(removed)
 
 
 def submit(job_id: str, work: Callable[[], None]) -> None:

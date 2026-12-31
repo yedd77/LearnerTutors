@@ -323,6 +323,28 @@ def delete_blueprint(course_id: int, document_id: str) -> bool:
     return True
 
 
+def delete_course_blueprints(course_id: int) -> set[str]:
+    """Remove every blueprint record of a course; return the document ids removed."""
+    removed: set[str] = set()
+    if not BLUEPRINT_ROOT.is_dir():
+        return removed
+    with _WRITE_LOCK:  # must not interleave with a paper being saved
+        for path in BLUEPRINT_ROOT.glob("*.json"):
+            record = _read(path)
+            if record and record.get("course_id") == int(course_id):
+                path.unlink(missing_ok=True)
+                removed.add(str(record.get("document_id") or path.stem))
+    return removed
+
+
+def course_document_ids(course_id: int) -> set[str]:
+    """Document ids that have a blueprint in this course."""
+    if not BLUEPRINT_ROOT.is_dir():
+        return set()
+    return {str(record.get("document_id")) for record in map(_read, BLUEPRINT_ROOT.glob("*.json"))
+            if record and record.get("course_id") == int(course_id) and record.get("document_id")}
+
+
 def set_enabled(course_id: int, document_id: str, enabled: bool) -> bool:
     """Include or exclude a paper from /exam; True when the paper exists."""
     with _WRITE_LOCK:  # read-modify-write: must not interleave with a re-upload
